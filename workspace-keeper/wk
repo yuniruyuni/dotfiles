@@ -1,0 +1,1421 @@
+#!/usr/bin/env python3
+"""wk (workspace-keeper): zellij の作業場(Claude Code セッションとシェルのタブ)を保存・停止し、再起動後に復元する。
+
+  wk save      [--dry-run] [--force] [--timeout SEC] [-z ZELLIJ_SESSION]
+  wk restore   [SNAPSHOT] [--no-attach] [--again]
+  wk list      [SNAPSHOT]
+  wk rename-tabs [--dry-run] [--current-pane]
+  wk new [DIR] [-g GROUP] [-- CLAUDE_ARGS]
+  wk install-hooks
+
+個人用に作ったもので、無保証です。MIT License(同じフォルダの LICENSE を参照)。
+"""
+
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import glob
+import json
+import os
+import re
+import signal
+import subprocess
+import sys
+import time
+import unicodedata
+from pathlib import Path
+
+HOME = Path.home()
+CLAUDE_DIR = HOME / ".claude"
+SESSIONS_DIR = CLAUDE_DIR / "sessions"
+PROJECTS_DIR = CLAUDE_DIR / "projects"
+STATE_DIR = Path(os.environ.get("XDG_STATE_HOME", HOME / ".local/state")) / "workspace-keeper"
+SNAP_DIR = STATE_DIR / "snapshots"
+FALLBACK_ZELLIJ_SESSION = "claude-restored"
+
+# ---------------------------------------------------------------- claude 引数の整理
+
+# 復元時に付け直す / 意味が変わるので落とすオプション
+DROP_FLAGS = {"-c", "--continue", "--fork-session", "--bg", "--background", "--tmux",
+              "-p", "--print", "--desktop"}
+DROP_WITH_VALUE = {"--session-id", "-n", "--name"}
+DROP_WITH_OPTIONAL_VALUE = {"-r", "--resume", "-w", "--worktree", "--from-pr",
+                            "--teleport", "--cloud"}
+# 値を 1 つ取るオプション
+VALUE_OPTS = {"--agent", "--agents", "--append-system-prompt", "--autocompact", "--debug-file",
+              "--effort", "--fallback-model", "--model", "--permission-mode",
+              "--permission-prompts", "--plugin-dir", "--plugin-url", "--settings",
+              "--setting-sources", "--system-prompt", "--system-prompt-snapshot",
+              "--max-budget-usd", "--json-schema", "--input-format", "--output-format",
+              "--remote-control-session-name-prefix", "--environment",
+              "--append-system-prompt-file", "--system-prompt-file"}
+OPTIONAL_VALUE_OPTS = {"-d", "--debug", "--remote-control", "--prompt-suggestions"}
+VARIADIC_OPTS = {"--add-dir", "--allowedTools", "--allowed-tools", "--disallowedTools",
+                 "--disallowed-tools", "--betas", "--file", "--mcp-config", "--tools"}
+
+
+def clean_claude_args(argv: list[str]) -> tuple[list[str], list[str]]:
+    """起動時の argv[1:] から、resume 時にも引き継ぐ引数と、落とした引数を返す。"""
+    keep: list[str] = []
+    dropped: list[str] = []
+    i = 0
+    n = len(argv)
+
+    def takes_value(j: int) -> bool:
+        return j < n and not argv[j].startswith("-")
+
+    while i < n:
+        a = argv[i]
+        base = a.split("=", 1)[0]
+        has_eq = "=" in a and a.startswith("--")
+        if base in DROP_FLAGS:
+            dropped.append(a); i += 1
+        elif base in DROP_WITH_VALUE:
+            if has_eq:
+                dropped.append(a); i += 1
+            else:
+                dropped += argv[i:i + 2]; i += 2
+        elif base in DROP_WITH_OPTIONAL_VALUE:
+            if not has_eq and takes_value(i + 1):
+                dropped += argv[i:i + 2]; i += 2
+            else:
+                dropped.append(a); i += 1
+        elif base in VALUE_OPTS:
+            if has_eq:
+                keep.append(a); i += 1
+            else:
+                keep += argv[i:i + 2]; i += 2
+        elif base in OPTIONAL_VALUE_OPTS:
+            if not has_eq and takes_value(i + 1):
+                keep += argv[i:i + 2]; i += 2
+            else:
+                keep.append(a); i += 1
+        elif base in VARIADIC_OPTS:
+            keep.append(a); i += 1
+            if not has_eq:
+                while takes_value(i):
+                    keep.append(argv[i]); i += 1
+        elif a.startswith("-"):
+            keep.append(a); i += 1
+        else:
+            # 位置引数 = 初期プロンプト。resume 時に再送されると困るので落とす
+            dropped.append(a); i += 1
+    return keep, dropped
+
+
+# ---------------------------------------------------------------- プロセス情報
+
+def proc_starttime(pid: int) -> str | None:
+    try:
+        stat = Path(f"/proc/{pid}/stat").read_text()
+    except OSError:
+        return None
+    # comm に空白や括弧が入りうるので、最後の ')' 以降を分割する
+    fields = stat[stat.rindex(")") + 2:].split()
+    return fields[19]  # field 22 (starttime)
+
+
+def proc_alive(pid: int, start: str | None) -> bool:
+    st = proc_starttime(pid)
+    return st is not None and (start is None or st == start)
+
+
+def proc_cmdline(pid: int) -> list[str]:
+    try:
+        raw = Path(f"/proc/{pid}/cmdline").read_bytes()
+    except OSError:
+        return []
+    return [s.decode(errors="replace") for s in raw.split(b"\0") if s]
+
+
+def proc_environ(pid: int) -> dict[str, str]:
+    try:
+        raw = Path(f"/proc/{pid}/environ").read_bytes()
+    except OSError:
+        return {}
+    env = {}
+    for item in raw.split(b"\0"):
+        if b"=" in item:
+            k, v = item.split(b"=", 1)
+            env[k.decode(errors="replace")] = v.decode(errors="replace")
+    return env
+
+
+def proc_ppid(pid: int) -> int | None:
+    try:
+        stat = Path(f"/proc/{pid}/stat").read_text()
+    except OSError:
+        return None
+    return int(stat[stat.rindex(")") + 2:].split()[1])
+
+
+def ancestor_pids() -> set[int]:
+    pids = set()
+    pid: int | None = os.getpid()
+    while pid and pid > 1 and pid not in pids:
+        pids.add(pid)
+        pid = proc_ppid(pid)
+    return pids
+
+
+def find_transcript(session_id: str) -> Path | None:
+    hits = glob.glob(str(PROJECTS_DIR / "*" / f"{session_id}.jsonl"))
+    return Path(hits[0]) if hits else None
+
+
+def transcript_tail_ok(path: Path) -> bool:
+    """最後の非空行が JSON として読めるか。"""
+    try:
+        with path.open("rb") as f:
+            f.seek(0, os.SEEK_END)
+            size = f.tell()
+            f.seek(max(0, size - 1024 * 1024))
+            lines = [l for l in f.read().splitlines() if l.strip()]
+        if not lines:
+            return False
+        json.loads(lines[-1])
+        return True
+    except (OSError, ValueError):
+        return False
+
+
+# ---------------------------------------------------------------- zellij
+
+def clean_env() -> dict[str, str]:
+    """このツールが claude/zellij 内から呼ばれても、子に変数を漏らさない。"""
+    keep = {"ZELLIJ_CONFIG_FILE", "ZELLIJ_CONFIG_DIR"}  # 設定の場所はセッションに依らないので残す
+    return {k: v for k, v in os.environ.items()
+            if k in keep or not (k.startswith("CLAUDE") or k.startswith("ZELLIJ"))}
+
+
+def zj(*args: str, session: str | None = None, check: bool = True) -> str:
+    cmd = ["zellij"] + (["-s", session] if session else []) + list(args)
+    r = subprocess.run(cmd, env=clean_env(), capture_output=True, text=True)
+    if check and r.returncode != 0:
+        raise RuntimeError(f"{' '.join(cmd)} failed: {r.stderr.strip() or r.stdout.strip()}")
+    return r.stdout
+
+
+def zj_sessions() -> dict[str, str]:
+    """{name: 'active' | 'exited'}"""
+    out = zj("list-sessions", "-n", check=False)
+    res = {}
+    for line in out.splitlines():
+        if not line.strip():
+            continue
+        name = line.split()[0]
+        res[name] = "exited" if "EXITED" in line else "active"
+    return res
+
+
+def zj_panes(session: str) -> list[dict]:
+    try:
+        return json.loads(zj("action", "list-panes", "--json", "-a", session=session))
+    except (RuntimeError, ValueError):
+        return []
+
+
+def zj_terminal_panes(session: str) -> list[dict]:
+    return [p for p in zj_panes(session) if not p.get("is_plugin")]
+
+
+# ---------------------------------------------------------------- セッション検出
+
+def discover() -> list[dict]:
+    """動いている interactive な claude セッションの一覧。"""
+    found = []
+    pane_cache: dict[str, list[dict]] = {}
+    for f in sorted(SESSIONS_DIR.glob("*.json")):
+        try:
+            d = json.loads(f.read_text())
+        except (OSError, ValueError):
+            continue
+        pid = d.get("pid")
+        if not isinstance(pid, int) or d.get("kind", "interactive") != "interactive":
+            continue
+        if not proc_alive(pid, d.get("procStart")):
+            continue  # 古いファイル / pid 再利用
+        argv = proc_cmdline(pid)
+        keep, dropped = clean_claude_args(argv[1:])
+        env = proc_environ(pid)
+        z = None
+        zname, zpane = env.get("ZELLIJ_SESSION_NAME"), env.get("ZELLIJ_PANE_ID")
+        if zname and zpane is not None and zpane.isdigit():
+            if zname not in pane_cache:
+                pane_cache[zname] = zj_terminal_panes(zname)
+            pinfo = next((p for p in pane_cache[zname] if p.get("id") == int(zpane)), {})
+            z = {"session": zname, "pane_id": int(zpane),
+                 "tab_position": pinfo.get("tab_position"), "tab_name": pinfo.get("tab_name"),
+                 "title": pinfo.get("title")}
+        found.append({
+            "session_id": d["sessionId"],
+            "name": d.get("name"),
+            "cwd": d.get("cwd") or os.readlink(f"/proc/{pid}/cwd"),
+            "pid": pid,
+            "proc_start": d.get("procStart"),
+            "status_at_save": d.get("status"),
+            "args": keep,
+            "dropped_args": dropped,
+            "zellij": z,
+        })
+    return found
+
+
+def session_status(pid: int) -> str | None:
+    try:
+        return json.loads((SESSIONS_DIR / f"{pid}.json").read_text()).get("status")
+    except (OSError, ValueError):
+        return None
+
+
+def sort_key(s: dict):
+    z = s.get("zellij") or {}
+    return (z.get("session") or "~", z.get("tab_position") if z.get("tab_position") is not None else 1 << 30,
+            z.get("pane_id") if z.get("pane_id") is not None else 1 << 30, s["session_id"])
+
+
+# ---------------------------------------------------------------- スナップショット
+
+def write_snapshot(path: Path, snap: dict) -> None:
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(snap, ensure_ascii=False, indent=2))
+    os.replace(tmp, path)
+
+
+def update_latest(path: Path) -> None:
+    link = SNAP_DIR / "latest"
+    tmp = SNAP_DIR / ".latest.tmp"
+    if tmp.is_symlink() or tmp.exists():
+        tmp.unlink()
+    tmp.symlink_to(path.name)
+    os.replace(tmp, link)
+
+
+def resolve_snapshot(arg: str | None) -> Path:
+    if arg:
+        p = Path(arg)
+        if not p.exists() and (SNAP_DIR / arg).exists():
+            p = SNAP_DIR / arg
+    else:
+        p = SNAP_DIR / "latest"
+    if not p.exists():
+        sys.exit(f"snapshot not found: {p}")
+    return p.resolve()
+
+
+def print_table(sessions: list[dict], self_pid: int | None = None,
+                live: set[str] | None = None) -> None:
+    for s in sorted(sessions, key=sort_key):
+        z = s.get("zellij") or {}
+        where = f"{z['session']}#tab{z.get('tab_position')}" if z else "(no zellij)"
+        flags = []
+        if s.get("pid") == self_pid:
+            flags.append("self")
+        if s.get("status_at_save") == "busy":
+            flags.append("busy")
+        if "stopped" in s:
+            flags.append("stopped" if s["stopped"] else "NOT-STOPPED")
+        if s.get("restored_at"):
+            flags.append("restored")
+        if live is not None:
+            flags.append("running" if s["session_id"] in live else "not-running")
+        print(f"  {where:<28} {s.get('name') or '-':<22} {s['session_id'][:8]}  "
+              f"{s['cwd']}  {' '.join(flags)}")
+        if s.get("dropped_args"):
+            print(f"      dropped args: {s['dropped_args']}")
+
+
+# ---------------------------------------------------------------- save
+
+def find_self_pid(sessions: list[dict]) -> int | None:
+    anc = ancestor_pids()
+    for s in sessions:
+        if s["pid"] in anc:
+            return s["pid"]
+    return None
+
+
+def stop_one(s: dict, term_timeout: float = 10.0) -> None:
+    """SIGTERM → (timeout) → SIGKILL。結果を s に書き込む。"""
+    pid, start = s["pid"], s["proc_start"]
+    if proc_alive(pid, start):
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except ProcessLookupError:
+            pass
+        deadline = time.time() + term_timeout
+        while time.time() < deadline and proc_alive(pid, start):
+            time.sleep(0.2)
+        if proc_alive(pid, start):
+            s["killed"] = True
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            deadline = time.time() + 5
+            while time.time() < deadline and proc_alive(pid, start):
+                time.sleep(0.2)
+    if proc_alive(pid, start):
+        s["stopped"] = False
+        s["error"] = "process did not exit"
+        return
+    tr = find_transcript(s["session_id"])
+    s["transcript"] = str(tr) if tr else None
+    if tr is None:
+        s["stopped"] = False
+        s["error"] = "transcript not found (resume impossible)"
+    elif not transcript_tail_ok(tr):
+        s["stopped"] = False
+        s["error"] = "transcript tail is not valid JSON"
+    else:
+        s["stopped"] = True
+
+
+def shell_tabs_of(zname: str, claude_panes: set[int]) -> tuple[list[dict], set[int]]:
+    """zellij セッションの、claude のいないタブ(シェルのタブ)の記録と、記録済みとして閉じてよいペイン。
+
+    claude のいるタブにある、claude 以外のペイン(Ctrl y の一時的なシェルなど)は記録しないが、
+    閉じてよいものに含める。フローティングのペインはどちらにも入れない。"""
+    tabs: dict[int, list[dict]] = {}
+    for p in zj_terminal_panes(zname):
+        if p.get("is_floating") or p.get("is_suppressed"):
+            continue
+        tabs.setdefault(p["tab_id"], []).append(p)
+    records, closable = [], set()
+    for tab_id, ps in tabs.items():
+        ids = {p["id"] for p in ps}
+        if ids & claude_panes:
+            closable |= ids - claude_panes
+            continue
+        first = min(ps, key=lambda p: (p.get("pane_y", 0), p.get("pane_x", 0)))
+        records.append({"session": zname, "tab_id": tab_id, "tab_position": first.get("tab_position"),
+                        "tab_name": first.get("tab_name"), "cwd": first.get("pane_cwd") or str(HOME)})
+        closable |= ids
+    return records, closable
+
+
+def cleanup_zellij(stopped: list[dict], closable: dict[str, set[int]] | None = None) -> list[str]:
+    """停止した claude と、記録したシェルのタブを閉じる。残るものが無くなった zellij セッションは消す。"""
+    closable = closable or {}
+    msgs = []
+    by_session: dict[str, set[int]] = {}
+    for s in stopped:
+        z = s.get("zellij")
+        if z:
+            by_session.setdefault(z["session"], set()).add(z["pane_id"])
+    for zname, ids in closable.items():
+        by_session.setdefault(zname, set())
+    for zname, claude_ids in by_session.items():
+        if zj_sessions().get(zname) != "active":
+            continue
+        ours = claude_ids | closable.get(zname, set())
+        panes = [p for p in zj_terminal_panes(zname) if not p.get("is_floating")]
+        others = {p["id"] for p in panes} - ours
+        if not others:
+            # 全部記録できたセッション: 丸ごと消す(標準の resurrect に --continue のまま拾われないように)
+            zj("kill-session", zname, check=False)
+            time.sleep(0.5)
+            zj("delete-session", "--force", zname, check=False)
+            msgs.append(f"zellij session '{zname}' removed")
+            continue
+        by_tab: dict[int, set[int]] = {}
+        for p in panes:
+            by_tab.setdefault(p["tab_id"], set()).add(p["id"])
+        closed_tabs = 0
+        for tab_id, ids in by_tab.items():
+            mine = ids & ours
+            if not mine:
+                continue
+            if mine == ids:
+                zj("action", "close-tab", "-t", str(tab_id), session=zname, check=False)
+                closed_tabs += 1
+            else:
+                for pid_ in mine:
+                    zj("action", "close-pane", "-p", str(pid_), session=zname, check=False)
+        closed = len(ours & {p["id"] for p in panes})
+        msgs.append(f"zellij session '{zname}': closed {closed} pane(s) ({closed_tabs} tab(s)), "
+                    f"{len(others)} other pane(s) left")
+    return msgs
+
+
+def cmd_save(a) -> int:
+    sessions = discover()
+    if a.zellij_session:
+        sessions = [s for s in sessions if (s.get("zellij") or {}).get("session") == a.zellij_session]
+    if not sessions and not a.zellij_session:
+        print("no running claude sessions")
+        return 0
+    self_pid = find_self_pid(sessions)
+    print(f"{len(sessions)} session(s):")
+    print_table(sessions, self_pid)
+    if a.dry_run:
+        return 0
+
+    # 1. busy なものは idle になるまで待つ(自分自身は除く)
+    if not a.force:
+        deadline = time.time() + a.timeout
+        while True:
+            busy = [s for s in sessions if s["pid"] != self_pid
+                    and session_status(s["pid"]) == "busy"]
+            if not busy:
+                break
+            if time.time() > deadline:
+                print("timeout waiting for busy sessions (use --force to stop anyway):")
+                for s in busy:
+                    print(f"  {s.get('name')} {s['session_id'][:8]} {s['cwd']}")
+                return 2
+            print(f"waiting for {len(busy)} busy session(s)... "
+                  f"({', '.join(s.get('name') or s['session_id'][:8] for s in busy)})", flush=True)
+            time.sleep(3)
+
+    # 2. 止める直前に読み直して記録(/clear による sessionId 変更を拾う)
+    fresh = {s["pid"]: s for s in discover()}
+    sessions = [fresh.get(s["pid"], s) for s in sessions]
+    sessions.sort(key=sort_key)
+
+    ts = dt.datetime.now().strftime("%Y%m%d-%H%M%S")
+    SNAP_DIR.mkdir(parents=True, exist_ok=True)
+    snap_path = SNAP_DIR / f"{ts}.json"
+    screens = SNAP_DIR / f"{ts}.screens"
+    screens.mkdir(exist_ok=True)
+    for s in sessions:
+        z = s.get("zellij")
+        if z:
+            out = zj("action", "dump-screen", "-p", str(z["pane_id"]), session=z["session"], check=False)
+            if out.strip():
+                f = screens / f"{s['session_id']}.txt"
+                f.write_text(out)
+                s["screen_file"] = str(f)
+    # claude のいない(シェルの)タブも記録する。閉じるのは claude を止めたあと
+    znames = {(s.get("zellij") or {}).get("session") for s in sessions} - {None}
+    if a.zellij_session:
+        znames.add(a.zellij_session)
+    shell_tabs: list[dict] = []
+    closable: dict[str, set[int]] = {}
+    for zname in sorted(znames):
+        claude_panes = {s["zellij"]["pane_id"] for s in sessions
+                        if (s.get("zellij") or {}).get("session") == zname}
+        recs, cl = shell_tabs_of(zname, claude_panes)
+        shell_tabs += recs
+        closable[zname] = cl
+    for t in shell_tabs:
+        print(f"  shell tab  {t['session']}#tab{t['tab_position']}  {t['tab_name']}  ({t['cwd']})")
+    snap = {"version": 1, "created_at": dt.datetime.now().isoformat(timespec="seconds"),
+            "state": "stopping", "sessions": sessions, "shell_tabs": shell_tabs}
+    write_snapshot(snap_path, snap)
+    update_latest(snap_path)
+
+    # 3. 止めて確かめる(自分自身は最後に別プロセスで)
+    others = [s for s in sessions if s["pid"] != self_pid]
+    for s in others:
+        stop_one(s)
+        mark = "ok" if s["stopped"] else f"FAILED: {s['error']}"
+        print(f"  stop {s.get('name') or s['session_id'][:8]:<22} {mark}", flush=True)
+    write_snapshot(snap_path, snap)
+
+    for m in cleanup_zellij([s for s in others if s["stopped"]], closable):
+        print(f"  {m}")
+
+    failed = [s for s in others if not s["stopped"]]
+    self_s = next((s for s in sessions if s["pid"] == self_pid), None)
+    if self_s:
+        self_s["stopped"] = True   # 後で detached プロセスが確かめて書き直す
+        self_s["self"] = True
+    snap["state"] = "saved" if not failed else "partial"
+    write_snapshot(snap_path, snap)
+    print(f"snapshot: {snap_path} ({snap['state']})")
+    if failed:
+        print(f"{len(failed)} session(s) could not be stopped cleanly; they will be skipped by restore.")
+
+    if self_s:
+        print("stopping this claude session itself in a moment...", flush=True)
+        detach_and_stop_self(snap_path, self_s)
+    return 1 if failed else 0
+
+
+def detach_and_stop_self(snap_path: Path, self_s: dict) -> None:
+    """自分を動かしている claude を止める。止めると親ごと消えるので、setsid した子に任せる。"""
+    if os.fork() != 0:
+        return
+    os.setsid()
+    if os.fork() != 0:
+        os._exit(0)
+    devnull = os.open(os.devnull, os.O_RDWR)
+    for fd in (0, 1, 2):
+        os.dup2(devnull, fd)
+    log = open(STATE_DIR / "self-stop.log", "a")
+    try:
+        time.sleep(1.5)
+        stop_one(self_s)
+        snap = json.loads(snap_path.read_text())
+        for i, s in enumerate(snap["sessions"]):
+            if s["session_id"] == self_s["session_id"]:
+                snap["sessions"][i] = self_s
+        if not self_s["stopped"] and snap["state"] == "saved":
+            snap["state"] = "partial"
+        write_snapshot(snap_path, snap)
+        if self_s["stopped"]:
+            cleanup_zellij([self_s])
+        log.write(f"{dt.datetime.now().isoformat()} self stop: {self_s.get('stopped')} "
+                  f"{self_s.get('error', '')}\n")
+    except Exception as e:  # noqa: BLE001
+        log.write(f"{dt.datetime.now().isoformat()} self stop error: {e!r}\n")
+    finally:
+        log.close()
+        os._exit(0)
+
+
+# ---------------------------------------------------------------- 設定・状態
+
+CONFIG_FILE = Path(os.environ.get("XDG_CONFIG_HOME", HOME / ".config")) / "workspace-keeper" / "config.toml"
+STATUS_DIR = STATE_DIR / "status"
+DEFAULT_MARKS = {"busy": "⏳", "attention": "🔔", "done": "✅"}
+_config_cache: dict | None = None
+
+
+def load_config() -> dict:
+    global _config_cache
+    if _config_cache is None:
+        try:
+            import tomllib
+            _config_cache = tomllib.loads(CONFIG_FILE.read_text())
+        except (OSError, ValueError, ImportError):
+            _config_cache = {}
+    return _config_cache
+
+
+def marks() -> dict[str, str]:
+    m = dict(DEFAULT_MARKS)
+    m.update({k: v for k, v in (load_config().get("marks") or {}).items() if isinstance(v, str)})
+    return m
+
+
+def strip_mark(name: str | None) -> str | None:
+    if not name:
+        return name
+    for m in set(marks().values()) | set(DEFAULT_MARKS.values()):
+        if m and name.startswith(m + " "):
+            return name[len(m) + 1:]
+    return name
+
+
+def get_status(session_id: str) -> str:
+    try:
+        return (STATUS_DIR / session_id).read_text().strip()
+    except OSError:
+        return ""
+
+
+def set_status(session_id: str, status: str) -> None:
+    STATUS_DIR.mkdir(parents=True, exist_ok=True)
+    f = STATUS_DIR / session_id
+    if not status:
+        f.unlink(missing_ok=True)
+        return
+    tmp = STATUS_DIR / f".{session_id}.{os.getpid()}"
+    tmp.write_text(status)
+    os.replace(tmp, f)
+
+
+def group_names() -> list[str]:
+    cfg = load_config()
+    names = [g.get("name") for g in cfg.get("groups") or [] if g.get("name")]
+    if cfg.get("default_group") and cfg["default_group"] not in names:
+        names.append(cfg["default_group"])
+    return names
+
+
+def default_group() -> str:
+    return load_config().get("default_group") or "claude"
+
+
+def pane_width() -> int:
+    w = load_config().get("pane_title_width")
+    return w if isinstance(w, int) and w > 8 else 60
+
+
+_title_cache: dict[str, str | None] = {}
+
+
+def conversation_title(session_id: str) -> str | None:
+    """transcript の最後の custom-title(/rename)か ai-title。"""
+    if session_id in _title_cache:
+        return _title_cache[session_id]
+    title = None
+    tr = find_transcript(session_id)
+    if tr:
+        try:
+            with tr.open("rb") as f:
+                f.seek(0, os.SEEK_END)
+                pos = f.tell()
+                buf = b""
+                while pos > 0 and title is None:
+                    step = min(256 * 1024, pos)
+                    pos -= step
+                    f.seek(pos)
+                    buf = f.read(step) + buf
+                    for line in reversed(buf.splitlines()[1 if pos > 0 else 0:]):
+                        if b'"custom-title"' not in line and b'"ai-title"' not in line:
+                            continue
+                        try:
+                            d = json.loads(line)
+                        except ValueError:
+                            continue
+                        t = d.get("customTitle") or d.get("aiTitle") or d.get("title")
+                        if d.get("type") in ("custom-title", "ai-title") and t:
+                            title = t
+                            break
+                    if pos > 0:
+                        buf = buf.split(b"\n", 1)[0]  # 途中で切れた先頭行だけ持ち越す
+        except OSError:
+            pass
+    _title_cache[session_id] = title
+    return title
+
+
+# ---------------------------------------------------------------- restore
+
+GENERIC_TAB = re.compile(r"^Tab #\d+$")
+TAB_WIDTH = 28
+
+
+def tab_width() -> int:
+    w = load_config().get("tab_width")
+    return w if isinstance(w, int) and w > 4 else TAB_WIDTH
+AUTO_NAMES_FILE = STATE_DIR / "auto-tab-names.json"
+
+
+def disp_width(s: str) -> int:
+    return sum(2 if unicodedata.east_asian_width(c) in "WF" else 1 for c in s)
+
+
+def truncate(s: str, width: int | None = None) -> str:
+    width = width or tab_width()
+    if disp_width(s) <= width:
+        return s
+    out, w = "", 0
+    for c in s:
+        cw = disp_width(c)
+        if w + cw > width - 1:
+            break
+        out += c
+        w += cw
+    return out.rstrip() + "…"
+
+
+def clean_title(title: str | None) -> str | None:
+    """claude がターミナルに出す会話タイトル(先頭のスピナー等を除く)。無ければ None。"""
+    if not title:
+        return None
+    t = re.sub(r"^[^\w]+", "", title).strip()
+    if not t or (t.lower().startswith("claude ") and "--" in t) or t in ("Claude Code", "claude"):
+        return None
+    return t
+
+
+def load_auto_names() -> set[str]:
+    """このツールが自動で付けたタブ名(ユーザーが付けた名前と区別するため)。"""
+    names: set[str] = set()
+    try:
+        names |= set(json.loads(AUTO_NAMES_FILE.read_text()))
+    except (OSError, ValueError):
+        pass
+    # 旧版は claude のセッション名をタブ名にしていた
+    for f in SNAP_DIR.glob("*.json"):
+        try:
+            names |= {s.get("name") for s in json.loads(f.read_text()).get("sessions", []) if s.get("name")}
+        except (OSError, ValueError):
+            pass
+    return names
+
+
+def remember_auto_names(new: set[str]) -> None:
+    try:
+        cur = set(json.loads(AUTO_NAMES_FILE.read_text()))
+    except (OSError, ValueError):
+        cur = set()
+    if new <= cur:
+        return
+    cur |= new
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    tmp = STATE_DIR / f".auto-tab-names.{os.getpid()}"
+    tmp.write_text(json.dumps(sorted(cur), ensure_ascii=False, indent=0))
+    os.replace(tmp, AUTO_NAMES_FILE)
+
+
+def is_custom_tab_name(name: str | None, auto: set[str]) -> bool:
+    name = strip_mark(name)
+    return bool(name) and not GENERIC_TAB.match(name) and name not in auto
+
+
+# タブ名は「グループ名:状態マーク 題名」。zellij プラグイン tab-groups が、`:` の前でグループに分けて表示する。
+
+def sep() -> str:
+    v = load_config().get("separator")
+    return v if isinstance(v, str) and len(v) == 1 else ":"
+
+
+def parse_tab(name: str | None) -> tuple[str | None, str]:
+    """タブ名を (グループ名, 題名(状態マーク付きのまま)) に分ける。グループが無ければ None。"""
+    name = name or ""
+    g, s_, t = name.partition(sep())
+    if s_ and g.strip():
+        return g.strip(), t.strip()
+    return None, name.strip()
+
+
+def make_tab(group: str, state: str, title: str) -> str:
+    mk = marks().get(state) or ""
+    return f"{group}{sep()}{mk + ' ' if mk else ''}{title}"
+
+
+def layout_file() -> Path | None:
+    """config.kdl の default_layout が指すレイアウトファイル(tab-groups のテンプレート入り)。"""
+    cfg = Path(os.environ.get("ZELLIJ_CONFIG_FILE") or HOME / ".config/zellij/config.kdl")
+    try:
+        m = re.search(r'^\s*default_layout\s+"([^"]+)"', cfg.resolve().read_text(), re.M)
+    except OSError:
+        return None
+    if not m:
+        return None
+    name = m.group(1)
+    p = Path(os.path.expanduser(name))
+    if not p.is_absolute():
+        p = HOME / ".config/zellij/layouts" / (name if name.endswith(".kdl") else f"{name}.kdl")
+    return p if p.exists() else None
+
+
+def tab_kdl(it: dict, focus: bool = False) -> str:
+    f = " focus=true" if focus else ""
+    head = f"    tab name={kdl_str(it['restore_tab_name'])} cwd={kdl_str(it['cwd'])}{f} {{\n"
+    if it["kind"] == "shell":
+        return head + "        pane\n    }"
+    args = " ".join(kdl_str(x) for x in it["args"] + ["--resume", it["session_id"]])
+    return (head + f"        pane command=\"claude\" {{\n"
+            f"            args {args}\n"
+            f"        }}\n"
+            f"    }}")
+
+
+def build_layout(items: list[dict]) -> str:
+    """claude とシェルを 1 つ 1 タブに並べたレイアウト。default_layout のテンプレート(サイドバー等)を使う。"""
+    tabs = "\n".join(tab_kdl(it, i == 0) for i, it in enumerate(items))
+    lf = layout_file()
+    text = lf.read_text().rstrip() if lf else ""
+    if text.endswith("}") and "default_tab_template" in text:
+        return text[:-1].rstrip() + "\n" + tabs + "\n}\n"
+    return "layout {\n" + tabs + "\n}\n"
+
+
+def kdl_str(s: str) -> str:
+    return '"' + s.replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n") + '"'
+
+
+def group_of(s: dict, snap_sessions: list[dict]) -> str:
+    """保存時のタブ名に「グループ名:」があればそれ。旧形式(グループのタブにスタック)ならそのタブ名。
+    どちらでもなければ default_group。"""
+    z = s.get("zellij") or {}
+    g, _ = parse_tab(z.get("tab_name"))
+    if g:
+        return g
+    tab = strip_mark(z.get("tab_name"))
+    if tab and not GENERIC_TAB.match(tab):
+        if tab in group_names():
+            return tab
+        same = [o for o in snap_sessions
+                if (o.get("zellij") or {}).get("session") == z.get("session")
+                and (o.get("zellij") or {}).get("tab_position") == z.get("tab_position")]
+        if len(same) >= 2:
+            return tab
+    return default_group()
+
+
+def restore_title(s: dict) -> tuple[str, bool]:
+    """復元するタブの題名と、それが自分で付けたものかどうか。
+    自分で付けた題名 > 会話の題名 > claude のセッション名。"""
+    z = s.get("zellij") or {}
+    g, t = parse_tab(z.get("tab_name"))
+    t = strip_mark(t) or ""
+    if g and t and t not in load_auto_names() and t != "claude" and t != os.path.basename(s["cwd"].rstrip("/")):
+        return t, True
+    return (conversation_title(s["session_id"]) or clean_title(strip_mark(z.get("title")))
+            or s.get("name") or s["session_id"][:8]), False
+
+
+def move_to_group_end(zname: str, tab_id: int, group: str) -> None:
+    """tab_id のタブを、同じグループの最後のタブの次へ動かす(move-tab を必要な回数だけ)。
+    ほかに同じグループのタブが無ければ末尾へ動かす。"""
+    tabs = list_tabs(zname)
+    pos = {t["id"]: t["pos"] for t in tabs}
+    if tab_id not in pos:
+        return
+    same = [t["pos"] for t in tabs if parse_tab(t["name"])[0] == group and t["id"] != tab_id]
+    if not same:
+        target = len(tabs) - 1  # 新しいグループは末尾へ
+    else:
+        target = max(same) + 1 if max(same) < pos[tab_id] else max(same)
+    step = "left" if target < pos[tab_id] else "right"
+    for _ in range(abs(pos[tab_id] - target)):
+        zj("action", "move-tab", "-t", str(tab_id), step, session=zname, check=False)
+
+
+def list_tabs(zname: str) -> list[dict]:
+    out = []
+    for line in zj("action", "list-tabs", session=zname, check=False).splitlines()[1:]:
+        parts = line.split(None, 2)
+        if len(parts) >= 2 and parts[0].isdigit():
+            out.append({"id": int(parts[0]), "pos": int(parts[1]), "name": parts[2] if len(parts) > 2 else ""})
+    return out
+
+
+def has_clients(zname: str) -> bool:
+    return len(zj("action", "list-clients", session=zname, check=False).strip().splitlines()) > 1
+
+
+TRUST_PROMPT = re.compile(r"trust this folder|Is this a project you created or one you trust")
+
+
+def pane_state(zname: str, session_id: str) -> tuple[str, str]:
+    """復元したペインの画面から、起動していない理由を推定する。(kind, 詳細)"""
+    pane = next((p for p in zj_terminal_panes(zname)
+                 if session_id in (p.get("pane_command") or "")), None)
+    if pane is None:
+        return "no-pane", "ペインが見つかりません"
+    if pane.get("exited"):
+        return "exited", f"claude が終了しました(exit {pane.get('exit_status')})"
+    screen = zj("action", "dump-screen", "-p", str(pane["id"]), session=zname, check=False)
+    if TRUST_PROMPT.search(screen):
+        return "trust", "フォルダの信頼確認で待っています(タブを開いて Yes を選んでください)"
+    tail = [l.strip() for l in screen.splitlines() if l.strip()][-3:]
+    return "unknown", " / ".join(tail)[:160] or "画面が空です"
+
+
+def wait_for_resumed(targets: list[dict], where: dict[str, str], timeout: float) -> set[str]:
+    """起動を待つ。未起動のものが全部「信頼確認待ち」になったら早めに打ち切る。"""
+    ids = {s["session_id"] for s in targets}
+    deadline = time.time() + timeout
+    seen: set[str] = set()
+    last_check = time.time()
+    while time.time() < deadline:
+        seen = ids & discover_raw_ids()
+        if seen == ids:
+            break
+        if time.time() - last_check > 5:
+            last_check = time.time()
+            waiting = [s for s in targets if s["session_id"] not in seen]
+            if all(pane_state(where[s["session_id"]], s["session_id"])[0] in ("trust", "exited")
+                   for s in waiting):
+                break
+        time.sleep(1)
+    return seen
+
+
+def discover_raw_ids() -> set[str]:
+    ids = set()
+    for f in SESSIONS_DIR.glob("*.json"):
+        try:
+            d = json.loads(f.read_text())
+        except (OSError, ValueError):
+            continue
+        if isinstance(d.get("pid"), int) and proc_alive(d["pid"], d.get("procStart")):
+            ids.add(d.get("sessionId"))
+    return ids
+
+
+def cmd_restore(a) -> int:
+    snap_path = resolve_snapshot(a.snapshot)
+    snap = json.loads(snap_path.read_text())
+    if snap.get("state") == "stopping" and not a.force:
+        sys.exit(f"{snap_path}: save did not finish (state=stopping). use --force to restore anyway.")
+
+    live = discover_raw_ids()
+    targets = []
+    for s in sorted(snap["sessions"], key=sort_key):
+        label = f"{s.get('name')} {s['session_id'][:8]}"
+        if not s.get("stopped") and not a.force:
+            print(f"  skip (not stopped cleanly): {label}")
+        elif s["session_id"] in live:
+            print(f"  skip (already running): {label}")
+        elif s.get("restored_at") and not a.again:
+            print(f"  skip (already restored; use --again): {label}")
+        elif not os.path.isdir(s["cwd"]):
+            print(f"  skip (cwd missing: {s['cwd']}): {label}")
+        else:
+            targets.append(s)
+    shells = []
+    for t in snap.get("shell_tabs") or []:
+        if t.get("restored_at") and not a.again:
+            print(f"  skip (already restored; use --again): shell {t['tab_name']}")
+        elif not os.path.isdir(t["cwd"]):
+            print(f"  skip (cwd missing: {t['cwd']}): shell {t['tab_name']}")
+        else:
+            shells.append(t)
+    if not targets and not shells:
+        print("nothing to restore")
+        return 0
+
+    # claude とシェルのタブを、保存したときの並び順(セッション、タブの位置)で 1 つずつタブにする
+    items: list[dict] = []
+    for s in targets:
+        s["kind"] = "claude"
+        s["restore_group"] = group_of(s, snap["sessions"])
+        title, custom = restore_title(s)
+        title = title if custom else truncate(title, pane_width())
+        s["restore_title"] = title
+        s["restore_custom"] = custom
+        s["restore_tab_name"] = make_tab(s["restore_group"], "", title)
+        items.append(s)
+    for t in shells:
+        g, title = parse_tab(t.get("tab_name"))
+        title = strip_mark(title) or ""
+        if not title or GENERIC_TAB.match(title):
+            title = os.path.basename(t["cwd"].rstrip("/")) or "shell"
+        t["kind"] = "shell"
+        t["restore_group"] = g or default_group()
+        t["restore_tab_name"] = make_tab(t["restore_group"], "", title)
+        items.append(t)
+
+    def order(it: dict):
+        z = it.get("zellij") or (it if it["kind"] == "shell" else {})
+        pos = z.get("tab_position")
+        return (z.get("session") or "~", pos if pos is not None else 1 << 30, it["kind"] == "shell")
+    items.sort(key=order)
+
+    current = os.environ.get("ZELLIJ_SESSION_NAME") if os.environ.get("ZELLIJ") else None
+    sessions_seen = [(s.get("zellij") or {}).get("session") for s in targets if s.get("zellij")]
+    sessions_seen += [t["session"] for t in shells]
+    zname = (a.session or load_config().get("session_name") or current
+             or (max(set(sessions_seen), key=sessions_seen.count) if sessions_seen else None)
+             or FALLBACK_ZELLIJ_SESSION)
+
+    if a.dry_run:
+        print(f"zellij session '{zname}':")
+        for it in items:
+            run = ("claude " + " ".join(it["args"] + ["--resume", it["session_id"]])) if it["kind"] == "claude" \
+                else "(shell)"
+            print(f"  tab '{it['restore_tab_name']}': cd {it['cwd']} && {run}")
+        return 0
+
+    remember_auto_names({s["restore_title"] for s in targets if not s["restore_custom"]})
+    attach_names: list[str] = []
+    where: dict[str, str] = {}  # session_id -> 実際に入れた zellij セッション名
+    state = zj_sessions().get(zname)
+    if state == "active" and not has_clients(zname):
+        # クライアントが居ないセッションには new-tab が効かないので別名で作る
+        base, k = f"{zname}-restored", 1
+        target = base
+        while zj_sessions().get(target) == "active":
+            k += 1
+            target = f"{base}{k}"
+        print(f"'{zname}' is running without clients; creating '{target}' instead")
+        zname, state = target, zj_sessions().get(target)
+    print(f"zellij session '{zname}':")
+    if state == "active":
+        # 既存セッションに足す: 1 つずつ新しいタブで開き、そのグループの末尾へ動かす
+        for it in items:
+            cmd = ["--", "claude"] + it["args"] + ["--resume", it["session_id"]] if it["kind"] == "claude" else []
+            out = zj("action", "new-tab", "--no-focus", "-n", it["restore_tab_name"], "-c", it["cwd"],
+                     *cmd, session=zname)
+            tid = out.strip().splitlines()[-1] if out.strip() else ""
+            if tid.isdigit():
+                move_to_group_end(zname, int(tid), it["restore_group"])
+            print(f"  + {it['restore_tab_name']}  ({it['cwd']})", flush=True)
+    else:
+        if state == "exited":
+            zj("delete-session", "--force", zname, check=False)
+        layout = SNAP_DIR / f"restore-{zname}.kdl"
+        SNAP_DIR.mkdir(parents=True, exist_ok=True)
+        layout.write_text(build_layout(items))
+        zj("attach", "--create-background", zname, "options", "--default-layout", str(layout))
+        for it in items:
+            print(f"  + {it['restore_tab_name']}  ({it['cwd']})", flush=True)
+        attach_names.append(zname)
+    for s in targets:
+        where[s["session_id"]] = zname
+    now = dt.datetime.now().isoformat(timespec="seconds")
+    for t in shells:
+        t["restored_at"] = now
+    write_snapshot(snap_path, snap)
+
+    ids = {s["session_id"] for s in targets}
+    print(f"waiting for sessions to come up (up to {a.wait:.0f}s)...", flush=True)
+    up = wait_for_resumed(targets, where, a.wait)
+    now = dt.datetime.now().isoformat(timespec="seconds")
+    for s in snap["sessions"]:
+        if s["session_id"] in up:
+            s["restored_at"] = now
+    write_snapshot(snap_path, snap)
+    missing = ids - up
+    print(f"restored {len(up)}/{len(ids)}")
+    for s in targets:
+        if s["session_id"] in missing:
+            _, why = pane_state(where[s["session_id"]], s["session_id"])
+            print(f"  not running yet: {s['restore_tab_name']}: {why}")
+    if missing:
+        print("  (動き出したあとは `wk list` で running と表示されます)")
+
+    if not attach_names:
+        return 1 if missing else 0
+    if a.no_attach or current or not sys.stdout.isatty():
+        print("attach with: " + ", ".join(f"zellij attach {g}" for g in attach_names))
+        return 1 if missing else 0
+    if len(attach_names) > 1:
+        print("other sessions: " + ", ".join(f"zellij attach {g}" for g in attach_names[1:]))
+    os.execvpe("zellij", ["zellij", "attach", attach_names[0]], clean_env())
+    return 0
+
+
+# ---------------------------------------------------------------- list
+
+def cmd_list(a) -> int:
+    if a.running:
+        sessions = discover()
+        print(f"{len(sessions)} running session(s):")
+        print_table(sessions, find_self_pid(sessions))
+        return 0
+    p = resolve_snapshot(a.snapshot)
+    snap = json.loads(p.read_text())
+    print(f"{p}  state={snap.get('state')}  created={snap.get('created_at')}")
+    print_table(snap["sessions"], live=discover_raw_ids())
+    for t in snap.get("shell_tabs") or []:
+        where = f"{t['session']}#tab{t.get('tab_position')}"
+        flag = "restored" if t.get("restored_at") else ""
+        print(f"  {where:<28} {'(shell) ' + (t.get('tab_name') or ''):<22} {'':8}  {t['cwd']}  {flag}")
+    for s in snap["sessions"]:
+        if s.get("error"):
+            print(f"  error {s['session_id'][:8]}: {s['error']}")
+    return 0
+
+
+# ---------------------------------------------------------------- rename-tabs / hook
+
+def focused_panes(zname: str) -> set[int]:
+    """クライアントが今見ているペイン ID。"""
+    out = zj("action", "list-clients", session=zname, check=False)
+    ids = set()
+    for line in out.splitlines()[1:]:
+        parts = line.split()
+        if len(parts) >= 2:
+            m = re.fullmatch(r"(?:terminal_)?(\d+)", parts[1])
+            if m:
+                ids.add(int(m.group(1)))
+    return ids
+
+
+STATUS_PRIORITY = ["attention", "done", "busy"]  # タブ(グループ)に出すマークの優先順
+
+
+def refresh_tabs(targets: list[str], pane_id: int | None = None, overwrite_custom: bool = False,
+                 width: int | None = None, dry_run: bool = False, quiet: bool = False) -> None:
+    """claude のいるタブの名前を「グループ名:状態マーク 会話の題名」に付け直す。
+
+    - グループ名は、タブ名にすでに「グループ名:」があればそれを残す(tab-groups で付け替えたもの)。
+      無ければ cwd から決める。
+    - 題名は、自分で付けたもの(このツールが付けた名前でも、既定の名前でもないもの)は残す。
+    - 1 つのタブに claude が複数いるときは、一番注意が必要な状態のマークを付ける。
+    """
+    by_pane = {((x.get("zellij") or {}).get("session"), (x.get("zellij") or {}).get("pane_id")): x
+               for x in discover() if x.get("zellij")}
+    auto = load_auto_names()
+    new_auto: set[str] = set()
+
+    for zname in targets:
+        focused = focused_panes(zname)
+        tabs: dict[int, list[dict]] = {}
+        for pnl in zj_terminal_panes(zname):
+            tabs.setdefault(pnl["tab_id"], []).append(pnl)
+        for tab_id, ps in tabs.items():
+            if pane_id is not None and not any(pnl["id"] == pane_id for pnl in ps):
+                continue
+            cps = [pnl for pnl in ps if (zname, pnl["id"]) in by_pane]
+            if not cps:
+                continue
+            old = ps[0].get("tab_name") or ""
+            states = []
+            for pnl in cps:
+                sid = by_pane[(zname, pnl["id"])]["session_id"]
+                st = get_status(sid)
+                if st == "done" and pnl["id"] in focused:
+                    st = ""  # 見ているタブの「完了・未読」は既読にする
+                    if not dry_run:
+                        set_status(sid, "")
+                states.append(st)
+            st = next((x for x in STATUS_PRIORITY if x in states), "")
+            if len(cps) >= 2:
+                # 旧形式(グループのタブに claude を重ねたスタック): ペイン名に各自のマーク、
+                # タブ名は「マーク グループ名」にする
+                for pnl, pst in zip(cps, states):
+                    sess = by_pane[(zname, pnl["id"])]
+                    oldp = pnl.get("title") or ""
+                    curp = strip_mark(oldp) or ""
+                    t = conversation_title(sess["session_id"]) or clean_title(curp) or sess.get("name") \
+                        or sess["session_id"][:8]
+                    base = truncate(t, pane_width())
+                    ours = (not curp or curp in auto or curp == base or clean_title(curp) == t
+                            or (curp.lower().startswith("claude ") and "--" in curp))
+                    if not ours and not overwrite_custom:
+                        base = curp
+                    else:
+                        new_auto.add(base)
+                    mk = marks().get(pst) or ""
+                    newp = f"{mk} {base}" if mk else base
+                    if newp != oldp and not dry_run:
+                        zj("action", "rename-pane", "-p", f"terminal_{pnl['id']}", newp, session=zname, check=False)
+                g, cur = parse_tab(old)
+                gname = g or strip_mark(cur) or default_group()
+                mk = marks().get(st) or ""
+                new = f"{mk} {gname}" if mk else gname
+                if new != old:
+                    if not quiet or dry_run:
+                        print(f"  {zname} tab: '{old}' -> '{new}'")
+                    if not dry_run:
+                        zj("action", "rename-tab-by-id", str(tab_id), new, session=zname, check=False)
+                continue
+            first = by_pane[(zname, cps[0]["id"])]
+            g, cur = parse_tab(old)
+            cur = strip_mark(cur) or ""
+            group = g or default_group()
+            basename = os.path.basename(first["cwd"].rstrip("/"))
+            custom = (cur and cur not in auto and cur not in ("claude", basename)
+                      and not GENERIC_TAB.match(cur) and not (g is None and cur in group_names()))
+            if custom and not overwrite_custom:
+                title = cur
+            else:
+                t = conversation_title(first["session_id"]) or clean_title(strip_mark(cps[0].get("title")))
+                title = truncate(t, width or pane_width()) if t else (cur or "claude")
+                new_auto.add(title)
+            new = make_tab(group, st, title)
+            if new != old:
+                if not quiet or dry_run:
+                    print(f"  {zname} tab: '{old}' -> '{new}'")
+                if not dry_run:
+                    zj("action", "rename-tab-by-id", str(tab_id), new, session=zname, check=False)
+    if new_auto and not dry_run:
+        remember_auto_names(new_auto)
+
+
+def cmd_rename_tabs(a) -> int:
+    pane_id = a.pane_id
+    zsess = a.zellij_session
+    if a.current_pane:
+        zsess = os.environ.get("ZELLIJ_SESSION_NAME")
+        pid_env = os.environ.get("ZELLIJ_PANE_ID")
+        if not zsess or not (pid_env or "").isdigit():
+            return 0
+        pane_id = int(pid_env)
+    targets = [zsess] if zsess else [n for n, st in zj_sessions().items() if st == "active"]
+    refresh_tabs(targets, pane_id=pane_id, overwrite_custom=a.all, width=a.width,
+                 dry_run=a.dry_run, quiet=a.quiet)
+    return 0
+
+
+HOOK_LOG = STATE_DIR / "hook.log"
+
+
+def hook_log(msg: str) -> None:
+    try:
+        STATE_DIR.mkdir(parents=True, exist_ok=True)
+        if HOOK_LOG.exists() and HOOK_LOG.stat().st_size > 256 * 1024:
+            HOOK_LOG.replace(HOOK_LOG.with_suffix(".log.1"))
+        with HOOK_LOG.open("a") as f:
+            f.write(f"{dt.datetime.now().isoformat(timespec='seconds')} {msg}\n")
+    except OSError:
+        pass
+
+
+def cmd_hook(a) -> int:
+    """Claude Code の hook から呼ばれ、状態を記録してタブ名を更新する。失敗しても 0 で返る。"""
+    try:
+        data = json.loads(sys.stdin.read() or "{}")
+    except ValueError:
+        return 0
+    try:
+        ev = data.get("hook_event_name") or ""
+        sid = data.get("session_id") or ""
+        if not sid:
+            return 0
+        if ev == "Notification":
+            hook_log(f"Notification {json.dumps({k: data.get(k) for k in ('notification_type', 'message', 'title')}, ensure_ascii=False)}")
+            nt = (data.get("notification_type") or "").lower()
+            msg = (data.get("message") or "").lower()
+            if "idle" in nt or "waiting for your input" in msg:
+                return 0  # 応答が終わって 60 秒放置した通知: 「完了」のままにする
+            new = "attention"
+        elif ev in ("UserPromptSubmit", "PreToolUse", "PostToolUse"):
+            new = "busy"
+        elif ev == "Stop":
+            new = "done"
+        elif ev == "SessionStart":
+            new = ""
+        elif ev == "SessionEnd":
+            set_status(sid, "")
+            return 0
+        else:
+            return 0
+        if new == get_status(sid) and ev not in ("Stop", "SessionStart"):
+            return 0  # 変化なし(PostToolUse などで頻繁に来る)
+        set_status(sid, new)
+        zsess = os.environ.get("ZELLIJ_SESSION_NAME")
+        if zsess:
+            refresh_tabs([zsess], quiet=True)
+    except Exception as e:  # noqa: BLE001
+        hook_log(f"error {e!r}")
+    return 0
+
+
+# ---------------------------------------------------------------- new
+
+def cmd_new(a) -> int:
+    """今のグループ(-g で指定も可)の末尾に、claude を開いた新しいタブを作る。"""
+    zname = os.environ.get("ZELLIJ_SESSION_NAME") if os.environ.get("ZELLIJ") else None
+    if not zname:
+        sys.exit("zellij の中で実行してください")
+    cwd = os.path.abspath(os.path.expanduser(a.dir or os.getcwd()))
+    if not os.path.isdir(cwd):
+        sys.exit(f"no such directory: {cwd}")
+    group = a.group
+    if not group:
+        # 呼び出したペイン(Ctrl q の Run ならフローティング)のいるタブのグループ
+        me = os.environ.get("ZELLIJ_PANE_ID")
+        tab = next((p.get("tab_name") for p in zj_panes(zname)
+                    if not p.get("is_plugin") and str(p.get("id")) == me), None)
+        group = parse_tab(tab)[0] or default_group()
+    extra = a.claude_args[1:] if a.claude_args[:1] == ["--"] else a.claude_args
+    args = list(load_config().get("claude_args") or ["--dangerously-skip-permissions"]) + extra
+    out = zj("action", "new-tab", "-n", make_tab(group, "", "claude"), "-c", cwd,
+             "--", "claude", *args, session=zname)
+    tid = out.strip().splitlines()[-1] if out.strip() else ""
+    if tid.isdigit():
+        move_to_group_end(zname, int(tid), group)
+    return 0
+
+
+# ---------------------------------------------------------------- install-hooks
+
+HOOK_EVENTS = ["UserPromptSubmit", "PostToolUse", "Stop", "Notification", "SessionStart", "SessionEnd"]
+
+
+def cmd_install_hooks(a) -> int:
+    """~/.claude/settings.json に、状態マーク用の hook(wk hook)を足す。何度実行しても同じ結果になる。
+
+    ほかの hook や設定はそのまま残す。旧名(cc-resurrect hook)の hook は wk に置き換える。"""
+    settings = CLAUDE_DIR / "settings.json"
+    wk = a.command or str(Path(__file__).resolve().parent.parent / "bin" / "wk")
+    want = f"{wk} hook"
+    try:
+        data = json.loads(settings.read_text())
+    except FileNotFoundError:
+        data = {}
+    except ValueError:
+        sys.exit(f"{settings} が JSON として読めません。手で直してから実行してください")
+    hooks = data.setdefault("hooks", {})
+    changed = []
+    for ev in HOOK_EVENTS:
+        groups = hooks.setdefault(ev, [])
+        found = False
+        for g in groups:
+            for h in g.get("hooks", []):
+                cmd = h.get("command") or ""
+                if re.search(r"(^|/)(wk|cc-resurrect) hook$", cmd):
+                    if found:
+                        continue
+                    found = True
+                    new = {"type": "command", "command": want, "async": True, "timeout": 10}
+                    if any(h.get(k) != v for k, v in new.items()):
+                        h.clear()
+                        h.update(new)
+                        changed.append(ev)
+        # 重複した(旧名と新名の両方がある)hook を取り除く
+        seen = False
+        for g in groups:
+            keep = []
+            for h in g.get("hooks", []):
+                if re.search(r"(^|/)(wk|cc-resurrect) hook$", h.get("command") or ""):
+                    if seen:
+                        changed.append(ev)
+                        continue
+                    seen = True
+                keep.append(h)
+            g["hooks"] = keep
+        hooks[ev] = [g for g in groups if g.get("hooks")]
+        if not found:
+            hooks[ev].append({"hooks": [{"type": "command", "command": want, "async": True, "timeout": 10}]})
+            changed.append(ev)
+    if not changed:
+        print(f"{settings}: hooks already installed")
+        return 0
+    if a.dry_run:
+        print(f"{settings}: would update {sorted(set(changed))}")
+        return 0
+    settings.parent.mkdir(parents=True, exist_ok=True)
+    if settings.exists():
+        backup = settings.with_suffix(".json.pre-wk")
+        if not backup.exists():
+            backup.write_text(settings.read_text())
+    tmp = settings.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n")
+    os.replace(tmp, settings)
+    print(f"{settings}: updated {sorted(set(changed))} -> {want}")
+    return 0
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(prog="wk", description=__doc__,
+                                 formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    p = sub.add_parser("save", help="record and stop all running claude sessions")
+    p.add_argument("--dry-run", action="store_true", help="only list what would be saved")
+    p.add_argument("--force", action="store_true", help="do not wait for busy sessions")
+    p.add_argument("--timeout", type=float, default=600, help="seconds to wait for busy sessions")
+    p.add_argument("-z", "--zellij-session", help="only sessions inside this zellij session")
+    p.set_defaults(func=cmd_save)
+
+    p = sub.add_parser("restore", help="resume saved sessions, one zellij tab each (named group:title)")
+    p.add_argument("snapshot", nargs="?", help="snapshot file (default: latest)")
+    p.add_argument("--dry-run", action="store_true")
+    p.add_argument("--no-attach", action="store_true")
+    p.add_argument("--again", action="store_true", help="restore even if already restored")
+    p.add_argument("--force", action="store_true", help="also restore sessions not stopped cleanly")
+    p.add_argument("--wait", type=float, default=120, help="seconds to wait for sessions to start")
+    p.add_argument("-s", "--session", help="zellij session to restore into "
+                   "(default: config session_name, the current session, or the original one)")
+    p.set_defaults(func=cmd_restore)
+
+    p = sub.add_parser("list", help="show a snapshot (or running sessions with --running)")
+    p.add_argument("snapshot", nargs="?")
+    p.add_argument("--running", action="store_true")
+    p.set_defaults(func=cmd_list)
+
+    p = sub.add_parser("rename-tabs", help="rename zellij tabs after each claude conversation title")
+    p.add_argument("-z", "--zellij-session", help="only this zellij session (default: all active)")
+    p.add_argument("--pane-id", type=int, help="only the tab containing this pane")
+    p.add_argument("--current-pane", action="store_true",
+                   help="only the tab of $ZELLIJ_PANE_ID (for use from a Claude Code hook)")
+    p.add_argument("--all", action="store_true", help="also overwrite tab names you set yourself")
+    p.add_argument("--width", type=int, default=None, help="max display width of a tab name")
+    p.add_argument("--dry-run", action="store_true")
+    p.add_argument("-q", "--quiet", action="store_true")
+    p.set_defaults(func=cmd_rename_tabs)
+
+    p = sub.add_parser("new", help="open a new claude tab at the end of the current group")
+    p.add_argument("dir", nargs="?", help="working directory (default: current directory)")
+    p.add_argument("-g", "--group", help="group name; default: the group of the current tab")
+    p.add_argument("claude_args", nargs=argparse.REMAINDER, help="extra args for claude (after --)")
+    p.set_defaults(func=cmd_new)
+
+    p = sub.add_parser("install-hooks", help="add the status hooks (wk hook) to ~/.claude/settings.json")
+    p.add_argument("--command", help="path of wk to call (default: the bin/wk next to this script)")
+    p.add_argument("--dry-run", action="store_true")
+    p.set_defaults(func=cmd_install_hooks)
+
+    p = sub.add_parser("hook", help="entry point for Claude Code hooks (reads hook JSON on stdin)")
+    p.set_defaults(func=cmd_hook)
+
+    a = ap.parse_args()
+    return a.func(a)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

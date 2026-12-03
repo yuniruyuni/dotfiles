@@ -1,0 +1,128 @@
+# workspace-keeper (`wk`)
+
+> **個人用に作ったツールです。無保証で、サポートや互換性の維持もしません。** 使う場合は自己責任でお願いします。zellij 0.46.1 と Claude Code の今の内部形式(`~/.claude/sessions/*.json`、transcript の jsonl)に依存しているので、どちらかが変わると動かなくなることがあります。ライセンスは [MIT](LICENSE) です。
+
+zellij の作業場を保存・停止し、再起動後に戻すためのツールです。
+
+- 再起動の前に `wk save` で、動いている Claude Code セッションと、同じ zellij セッションのシェルのタブをすべて記録して止めます。
+- 再起動後に `wk restore` で、1 つの zellij セッションの中に claude とシェルを 1 つ 1 タブで、元の並び順に戻します(claude は `--resume`、シェルは同じディレクトリで開くだけ)。
+- タブ名は、zellij プラグイン [tab-groups](../tab-groups/) の決まりに合わせて「グループ名:状態マーク 題名」にします。tab-groups が無くても動きますが、その場合はタブ名がそのまま見えるだけです。
+- Claude Code の hook から、各 claude の状態(応答中・回答待ち・完了)をタブ名に表示します。
+
+```
+wk save [--dry-run] [--force] [--timeout SEC] [-z ZELLIJ_SESSION]
+wk restore [SNAPSHOT] [--dry-run] [--no-attach] [--again] [--force] [-s SESSION]
+wk list [SNAPSHOT] | list --running
+wk new [DIR] [-g GROUP] [-- CLAUDE_ARGS]   # 今のグループの末尾に claude のタブを作る(Ctrl q から呼ぶ)
+wk rename-tabs [--dry-run] [--current-pane] [--all]
+wk install-hooks [--dry-run]   # ~/.claude/settings.json に状態マーク用の hook を足す(何度実行しても同じ)
+wk hook                  # Claude Code の hook から呼ぶ(stdin に hook の JSON)
+```
+
+必要なもの: Python 3.11 以上、zellij 0.46、Claude Code。設定ファイルは `~/.config/workspace-keeper/config.toml` です(無くても動きます)。
+
+```toml
+default_group = "misc"     # グループ(タブ名の「グループ名:」)の無いタブを入れるグループ
+pane_title_width = 60      # 会話の題名から付けるタブの題名の最大表示幅
+claude_args = ["--dangerously-skip-permissions"]   # wk new で claude に付ける引数
+
+[marks]                    # 状態マーク(空文字にすると付けない)
+busy = "⏳"
+attention = "🔔"
+done = "✅"
+```
+
+## 導入
+
+dotfiles の `setup.sh` が、次の 2 つと tab-groups の導入を行います(何度実行しても同じ結果になります)。
+
+1. `wk` に PATH を通す(dotfiles では `bin/wk` から呼んでいます)。
+2. `wk install-hooks` で、`~/.claude/settings.json` に hook を足す。
+
+zellij の `config.kdl` には、`Ctrl q` を書いておきます。
+
+```kdl
+bind "Ctrl q" { Run "wk" "new" { floating true; close_on_exit true; }; }
+```
+
+## save
+
+1. 応答中(busy)のセッションが idle になるまで待ちます。`--force` を付けると待ちません。
+2. 次の内容をスナップショットに記録します。
+   - `~/.claude/sessions/<pid>.json` の sessionId と cwd
+   - `/proc/<pid>/cmdline` の起動オプション(`--resume`、`--continue`、位置引数のプロンプトなどは落とします)
+   - zellij のタブの位置と名前、ペインのタイトル
+   - 画面のダンプ(書きかけの入力を残すため)
+   - 同じ zellij セッションの、claude のいないタブ(シェルのタブ)の名前・位置・ディレクトリ
+3. SIGTERM で停止します。10 秒経っても終わらなければ SIGKILL を送ります。
+4. プロセスが終了し、transcript の最終行が JSON として読めることを確かめます。
+5. claude のタブとシェルのタブを閉じます。claude のタブを `Ctrl y` で分割した一時的なシェルは記録せずに閉じます。全部記録できた zellij セッションは削除します。zellij 標準の resurrect が `--continue` のまま復元してしまうのを防ぐためです。
+6. claude の中から実行した場合は、その claude を最後に、setsid した子プロセスから止めます。
+
+スナップショットは `~/.local/state/workspace-keeper/snapshots/` に保存されます。最新のものは `latest` から参照できます。
+
+## restore
+
+- 同じ sessionId がすでに動いているセッションと、復元済みのセッションはスキップします。
+- claude とシェルを 1 つ 1 タブで、保存したときの並び順に作ります。
+- グループの決め方:
+  - 保存時のタブ名に「グループ名:」があれば、そのグループに戻します(手で付け替えたグループ名もそのまま戻ります)。
+  - 旧形式(グループのタブに claude を重ねたスタック)で保存したものは、そのタブのグループに戻します。
+  - それ以外は `default_group` に入れます。
+- シェルのタブは、保存時と同じディレクトリでシェルを開くだけです。そのとき動いていたコマンド(エディタや開発サーバーなど)は起動しません。
+- 題名は、自分で付けた題名があればそれ、無ければ transcript の最新の会話の題名(`ai-title`、`/rename` していれば `custom-title`)にします。
+- 復元先の zellij セッション:
+  - `-s` で指定したもの、`config.toml` の `session_name`、今いるセッション、元のセッションの順に決めます。
+  - そのセッションが無い(または EXITED の)場合は、全タブを含むレイアウトで新しく作ります。サイドバーなどは `config.kdl` の `default_layout`(tab-groups のレイアウト)のテンプレートを使います。
+  - クライアントがつながっているセッションなら、1 つずつ新しいタブで開き、そのグループの末尾に動かします。
+  - 動いているがクライアントが無いセッションには追加できないので、`<name>-restored` という名前で作ります。
+- 起動を最大 120 秒待ちます(`--wait` で変更可)。起動しないものがあれば、画面から理由を推定して表示します。たとえばホームディレクトリのように信頼が記録されないフォルダでは、信頼確認で止まるのでそう表示します。止まっているものがすべて信頼確認待ちなら、待たずに先へ進みます。
+- 動き出したかどうかは、あとから `wk list` の `running` / `not-running` で確認できます。
+
+## new
+
+`wk new [DIR]` を zellij の中で実行すると、今のタブのグループ(`-g` で指定も可)の末尾に、DIR(省略時は今のディレクトリ)で claude を開いた新しいタブを作ります。claude には `config.toml` の `claude_args`(既定は `--dangerously-skip-permissions`)を付けます。タブ名は最初は「グループ名:claude」で、会話に題名が付くと hook がその題名に変えます。
+
+zellij の設定で、`Ctrl q` に割り当てています。
+
+```kdl
+bind "Ctrl q" {
+    Run "wk" "new" {
+        floating true
+        close_on_exit true
+    }
+}
+```
+
+## 状態マーク
+
+`~/.claude/settings.json` の hook(UserPromptSubmit、PostToolUse、Stop、Notification、SessionStart、SessionEnd)から `wk hook` を呼ぶと、タブ名の題名の前に状態マークが付きます(`vtuber:⏳ 題名`)。
+
+```json
+{
+  "hooks": {
+    "Stop": [{ "hooks": [{ "type": "command", "command": "wk hook", "async": true, "timeout": 10 }] }]
+  }
+}
+```
+
+(UserPromptSubmit・PostToolUse・Notification・SessionStart・SessionEnd にも同じものを書きます。)
+
+| マーク | 状態 | 付くとき |
+|---|---|---|
+| ⏳ | 応答中 | プロンプトの送信、ツールの実行 |
+| 🔔 | 回答待ち | 許可や質問の通知(Notification)。60 秒放置の通知(idle_prompt)では付けません |
+| ✅ | 完了・未読 | 応答が終わったとき(Stop)。そのペインを見ている間は付けません。見たあとは、どこかで hook が動いたときに消えます |
+
+- 下のバーのグループには、中のタブのうち一番注意が必要な状態(🔔 > ✅ > ⏳ の順)のマークが付きます(今見ているタブは数えません)。
+- 題名は会話の題名(`ai-title`、`/rename` していれば `custom-title`)にします。自分で付けた題名は残し、マークだけを付けます(`rename-tabs --all` で上書きします)。このツールが付けた名前は `~/.local/state/workspace-keeper/auto-tab-names.json` に記録して区別しています。
+- 1 つのタブに claude が 2 つ以上あるとき(旧形式のスタック)は、従来どおりペイン名にマーク、タブ名に「マーク グループ名」を付けます。
+- 状態は `~/.local/state/workspace-keeper/status/<session_id>` に保存します。
+- マークは `config.toml` の `[marks]` で変えられます。空文字にすると付きません。
+- Notification の中身は、`~/.local/state/workspace-keeper/hook.log` に記録します。
+- hook は `async: true` で動くので、claude の動作は止まりません。
+
+## 注意
+
+- zellij のバックグラウンドセッション(クライアント未接続)では `action new-tab` / `new-pane` が効きません。そのため、新しくセッションを作るときは KDL レイアウトを渡して作ります。
+- zellij 0.46.1 では、セッションマネージャーで別のセッションに切り替えると、離れた側のセッションが落ちることがあります。そのため、このツールは 1 つの zellij セッションの中で、タブ名でグループを分けます。

@@ -3,3 +3,6 @@
 
 # claude-tabs のビルド結果(各マシンで cc-resurrect/plugin/install.sh が置く)
 plugins/*.wasm
+
+# tab-groups/install.sh が置くレイアウト(元は tab-groups/tab-groups.kdl)
+layouts/tab-groups.kdl

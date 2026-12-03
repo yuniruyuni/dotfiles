@@ -1,0 +1,79 @@
+# tab-groups
+
+> **個人用に作った zellij プラグインです。無保証で、サポートや互換性の維持もしません。** zellij 0.46.1 でだけ確かめています。ライセンスは [MIT](LICENSE)、参考にしたソフトウェアは [NOTICE](NOTICE) にまとめています。
+
+zellij のタブを、タブ名の「グループ名:題名」でグループに分けて表示します。グループは画面下のバーに、今のグループのタブは左のサイドバーに並びます。ほかのツールには依存しません([workspace-keeper](../workspace-keeper/) は、このタブ名の決まりに合わせて保存・復元をします)。
+
+## 画面の構成
+
+```
+                              │ 🔔 ロマンシングサ・ガ３ ショート切り抜き動画   ← 今のタブの題名(省略しない)
+ vtuber (3)                   ├──────────────────────────────────────────────
+                              │ (いま開いている claude)
+ ⏳ 世界樹の迷宮3 ショート切…  │
+    FF Resonance の企画        │                    ← サイドバー: 今のグループのタブ(今のタブは下線)
+ 🔔 ロマンシングサ・ガ３ シ…   │
+──────────────────────────────┴──────────────────────────────────────────────
+ Zellij (misc) NORMAL  🔔 vtuber  ✅ dev  misc       ← グループ。中で一番注意が必要な状態のマークが付く
+```
+
+- タブ名は「グループ名:状態マーク 題名」です(例: `vtuber:⏳ 世界樹の迷宮3 ショート切り抜き`)。`:` の前がグループ名で、`:` が無いタブは `default_group` に入ります。
+- キー操作(いずれも zellij 側の設定。Mac の Cmd は Windows では Alt)
+
+  | キー | 動き |
+  |---|---|
+  | `Ctrl+Cmd+H` / `L` | 前・次のグループへ(そのグループで最後に見ていたタブを開く) |
+  | `Ctrl+Cmd+P` / `N` | グループ内の前・次のタブへ(端では反対の端へ回り込む) |
+  | `Ctrl+Cmd+O` | 今のグループの末尾に、シェルのタブを作る |
+  | `Ctrl+Cmd+I` | 新しいグループを作る(仮の名前 `new`) |
+  | `Ctrl+Cmd+U` | 今のタブの題名を変える(打って Enter、Esc でやめる) |
+  | `Ctrl+Cmd+Y` | 今のグループの名前を変える(グループの全タブに反映) |
+  | `Ctrl+Cmd+M` | 今のタブを別のグループへ移す。フローティングの fzf で今あるグループから選ぶ(Enter)か、新しい名前を打つ(Alt+Enter) |
+
+  マウスでは、クリックで切り替え、ホイールで前後に移動、ダブルクリック(サイドバーは今のタブ、バーはグループ)で名前を変えられます。
+- Cmd を含むキーは、端末が kitty キーボードプロトコルで送るときだけ届きます(Ghostty は対応)。Windows Terminal は `Ctrl+Alt+H`・`Ctrl+Alt+I`・`Ctrl+Alt+M` を `Alt+Backspace`・`Alt+Tab`・`Alt+Enter` と区別できない形で送るので、設定の `sendInput` で kitty 方式の文字列(例: `\u001b[104;7u`)を送るようにしています。
+- グループは、タブ名の `:` の前に保存されている名前だけで決まります(ディレクトリなどから自動で決めることはしません)。
+  - 新しいタブ(`Ctrl+Cmd+O`)は、今のタブと同じグループに入ります。
+  - どのタブも `Ctrl+Cmd+M` で好きなグループへ移せます。グループ名の変更は `Ctrl+Cmd+Y` です。
+  - グループの無いタブ(`Tab #3` など)は、プラグインの設定 `default_group`(既定は `misc`)に入れて扱います。
+- 題名の先頭に状態マーク(既定は ⏳ 🔔 ✅。プラグインの設定 `busy` / `attention` / `done` で変更)があれば、バーのグループにも一番注意が必要なもの(🔔 > ✅ > ⏳)を出します。マークを付けるのは別のツールの役目です(workspace-keeper が Claude Code の状態を付けます)。
+
+## 導入
+
+`install.sh` を実行すると、ビルドして次の場所に置きます(Rust が要ります。`wasm32-wasip1` は無ければ足します)。何度実行しても同じ結果になります。dotfiles では `setup.sh` から呼んでいます。
+
+- `~/.config/zellij/plugins/tab-groups.wasm`
+- `~/.config/zellij/layouts/tab-groups.kdl`(サイドバー・題名・バーを並べたレイアウト)
+- `~/.cache/zellij/permissions.kdl` への権限の追記(細いサイドバーには許可の確認画面が収まらないため)
+
+`Ctrl+Cmd+M` の移動先の選択は、同じフォルダの `tab-groups-move`(Python と fzf を使う)です。dotfiles では `bin/tab-groups-move` から呼んでいます。
+
+## zellij の設定
+
+dotfiles の `zellij/config.kdl` が実例です。要点は次のとおりです。
+
+```kdl
+default_layout "tab-groups"
+
+load_plugins {
+    // キーを受けて移動などをする役(画面には出ない)
+    "file:~/.config/zellij/plugins/tab-groups.wasm" {
+        mode "nav"
+    }
+}
+
+keybinds {
+    shared_except "locked" {
+        bind "Ctrl Super n" "Ctrl Alt n" { MessagePlugin "file:~/.config/zellij/plugins/tab-groups.wasm" { name "next"; mode "nav"; }; }
+        // ほかに prev / next_group / prev_group / new_tab / new_group / rename_tab / rename_group
+        bind "Ctrl Super m" "Ctrl Alt m" { Run "tab-groups-move" { floating true; close_on_exit true; width "60%"; height "40%"; x "20%"; y "20%"; }; }
+    }
+}
+```
+
+zellij 0.46.1 で分かった制約と対処です。
+
+- プラグインへのキー入力では日本語が壊れます(文字コードの下位 1 バイトしか届かない)。名前の入力には zellij 自身のタブ名の入力(RenameTab モード)を使っています。
+- 画面に出ていない常駐プラグインからは、新しいタブを作れません。画面に出ているプラグインに作成を頼んでいます。
+- `children` をプラグインのペインと同じ分割に直接置くと、新しいタブを作れなくなります。`children` は `pane { }` で包みます。
+

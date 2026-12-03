@@ -1,0 +1,126 @@
+#!/usr/bin/env python3
+"""tab-groups-move: 今の zellij のタブを、別のグループへ移す。
+
+tab-groups のタブ名は「グループ名:題名」。今あるグループを fzf で選ぶ(Enter)か、
+新しいグループ名を打つ(Alt+Enter)と、タブ名の「グループ名:」を付け替えて、
+そのグループの末尾へ動かす。
+
+zellij の Run(フローティング)から呼ぶ前提。zellij のプラグインへのキー入力は日本語が壊れるので、
+入力は端末(fzf)で受ける。
+
+  tab-groups-move [--tab-id ID] [--separator :] [--default-group misc]
+
+個人用に作ったもので、無保証です。MIT License(同じフォルダの LICENSE を参照)。
+"""
+
+from __future__ import annotations
+
+import argparse
+import os
+import shutil
+import subprocess
+import sys
+
+
+def clean_env() -> dict[str, str]:
+    """Run から呼ばれたときの ZELLIJ_* を子に漏らさない(-s で明示する)。"""
+    return {k: v for k, v in os.environ.items()
+            if k in ("ZELLIJ_CONFIG_FILE", "ZELLIJ_CONFIG_DIR") or not k.startswith("ZELLIJ")}
+
+
+def zj(session: str, *args: str) -> str:
+    r = subprocess.run(["zellij", "-s", session, *args], env=clean_env(), capture_output=True, text=True)
+    return r.stdout
+
+
+def list_tabs(session: str) -> list[dict]:
+    out = []
+    for line in zj(session, "action", "list-tabs").splitlines()[1:]:
+        parts = line.split(None, 2)
+        if len(parts) >= 2 and parts[0].isdigit():
+            out.append({"id": int(parts[0]), "pos": int(parts[1]), "name": parts[2] if len(parts) > 2 else ""})
+    return out
+
+
+def current_tab_id(session: str, pane_id: str) -> int | None:
+    import json
+    try:
+        panes = json.loads(zj(session, "action", "list-panes", "--json", "-a"))
+    except ValueError:
+        return None
+    return next((p.get("tab_id") for p in panes
+                 if not p.get("is_plugin") and str(p.get("id")) == pane_id), None)
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(prog="tab-groups-move", description=__doc__,
+                                 formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--tab-id", type=int, help="移すタブ(既定: $ZELLIJ_PANE_ID のいるタブ)")
+    ap.add_argument("--separator", default=":", help="グループ名と題名の区切り(既定 :)")
+    ap.add_argument("--default-group", default="misc", help="グループの無いタブのグループ名(既定 misc)")
+    a = ap.parse_args()
+    sep = a.separator
+
+    session = os.environ.get("ZELLIJ_SESSION_NAME")
+    if not session:
+        sys.exit("zellij の中で実行してください")
+    tab_id = a.tab_id if a.tab_id is not None else current_tab_id(session, os.environ.get("ZELLIJ_PANE_ID", ""))
+    tabs = list_tabs(session)
+    cur = next((t for t in tabs if t["id"] == tab_id), None)
+    if cur is None:
+        sys.exit("タブが見つかりません")
+
+    def split(name: str) -> tuple[str, str]:
+        g, s, t = name.partition(sep)
+        return (g.strip(), t.strip()) if s and g.strip() else (a.default_group, name.strip())
+
+    group, title = split(cur["name"])
+    groups: list[str] = []
+    for t in tabs:
+        g = split(t["name"])[0]
+        if g not in groups:
+            groups.append(g)
+    choices = [g for g in groups if g != group]
+
+    fzf = shutil.which("fzf")
+    if fzf:
+        r = subprocess.run(
+            [fzf, "--print-query", "--layout=reverse", "--height=100%", "--no-multi",
+             "--prompt", "グループ> ",
+             "--header", f"移すタブ: {title}(今: {group})\n"
+                         "Enter 決定 / Alt+Enter 打った名前で新規 / Esc やめる",
+             "--header-first", "--bind", "alt-enter:print-query"],
+            input="\n".join(choices), capture_output=True, text=True)
+        if r.returncode not in (0, 1):  # 130 = Esc
+            return 0
+        lines = r.stdout.split("\n")
+        query = lines[0].strip() if lines else ""
+        picked = lines[1].strip() if len(lines) > 1 else ""
+        new = picked or query
+    else:
+        print(f"移すタブ: {title}(今: {group})")
+        print("今あるグループ: " + ", ".join(choices))
+        try:
+            new = input("グループ名> ").strip()
+        except EOFError:
+            return 0
+    new = new.replace(sep, "").strip()
+    if not new or new == group:
+        return 0
+
+    zj(session, "action", "rename-tab-by-id", str(tab_id), f"{new}{sep}{title}")
+    # 移し先のグループの最後のタブの次へ(新しいグループなら末尾へ)
+    pos = cur["pos"]
+    same = [t["pos"] for t in tabs if split(t["name"])[0] == new and t["id"] != tab_id]
+    if not same:
+        target = len(tabs) - 1
+    else:
+        target = max(same) + 1 if max(same) < pos else max(same)
+    step = "left" if target < pos else "right"
+    for _ in range(abs(pos - target)):
+        zj(session, "action", "move-tab", "-t", str(tab_id), step)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

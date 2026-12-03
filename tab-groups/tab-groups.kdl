@@ -1,4 +1,4 @@
-// claude-tabs のレイアウト(zellij の default_layout に指定する)
+// tab-groups のレイアウト(zellij の default_layout に指定する)
 //
 //   ┌ サイドバー(mode "tabs")─┬ 題名(mode "title")──────────┐
 //   │ 今のグループのタブ      ├──────────────────────────────┤
@@ -13,14 +13,14 @@ layout {
     default_tab_template {
         pane split_direction="vertical" {
             pane size=31 borderless=true {
-                plugin location="file:~/.config/zellij/plugins/claude-tabs.wasm" {
+                plugin location="file:~/.config/zellij/plugins/tab-groups.wasm" {
                     mode "tabs"
                     junction "1"
                 }
             }
             pane {
                 pane size=2 borderless=true {
-                    plugin location="file:~/.config/zellij/plugins/claude-tabs.wasm" {
+                    plugin location="file:~/.config/zellij/plugins/tab-groups.wasm" {
                         mode "title"
                     }
                 }
@@ -30,7 +30,7 @@ layout {
             }
         }
         pane size=2 borderless=true {
-            plugin location="file:~/.config/zellij/plugins/claude-tabs.wasm" {
+            plugin location="file:~/.config/zellij/plugins/tab-groups.wasm" {
                 mode "groups"
                 junction "30"
                 position "bottom"

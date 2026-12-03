@@ -1,0 +1,3 @@
+#!/bin/bash
+# workspace-keeper(zellij の作業場の保存・復元)。本体は ../workspace-keeper/wk
+exec "$(dirname "$(readlink -f "$0")")/../workspace-keeper/wk" "$@"

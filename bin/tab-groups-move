@@ -1,0 +1,3 @@
+#!/bin/bash
+# tab-groups: 今のタブを別のグループへ移す。本体は ../tab-groups/tab-groups-move
+exec "$(dirname "$(readlink -f "$0")")/../tab-groups/tab-groups-move" "$@"
