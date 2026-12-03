@@ -6,5 +6,3 @@ plugins/*.wasm
 
 # tab-groups/install.sh が置くレイアウト(元は tab-groups/tab-groups.kdl)
 layouts/tab-groups.kdl
-# wk install-layout が作るレイアウト
-layouts/wk-claude.kdl

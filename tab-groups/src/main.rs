@@ -54,8 +54,9 @@ struct State {
     hover_region: Option<Region>,
     hover_tab: Option<usize>,
     permitted: bool,
-    /// nav: 直前に見ていた(新しいタブの印が付いていない)タブのグループ。新しいタブをどのグループに入れるかに使う
-    last_group: Option<String>,
+    /// nav: クライアントごとの、直前に見ていた(新しいタブの印が付いていない)タブのグループ。
+    /// 新しいタブを、それを開いたクライアントがいたグループに入れるのに使う
+    last_group: BTreeMap<ClientId, String>,
     /// nav: タブの position ごとの、ターミナルのペイン ID(新しいタブの cwd を調べるのに使う)
     terminal_panes: BTreeMap<usize, u32>,
     /// nav: 整え終えた新しいタブ(同じタブを二度扱わないため)
@@ -182,12 +183,21 @@ impl ZellijPlugin for State {
                 self.tabs.sort_by_key(|t| t.position);
                 if self.mode == Mode::Nav {
                     self.adopt_new_tabs();
+                    // 各クライアントが今見ているグループを覚える(新しいタブの印のタブは除く)
+                    for t in &self.tabs {
+                        if new_tab_kind(&t.name).is_some() {
+                            continue;
+                        }
+                        let g = self.split(&t.name).0;
+                        for c in self.focusing_clients(t) {
+                            self.last_group.insert(c, g.clone());
+                        }
+                    }
                 }
                 if let Some(t) = self.tabs.iter().find(|t| t.active) {
                     if new_tab_kind(&t.name).is_none() {
                         let g = self.split(&t.name).0;
-                        self.last_in_group.insert(g.clone(), t.tab_id);
-                        self.last_group = Some(g);
+                        self.last_in_group.insert(g, t.tab_id);
                     }
                 }
                 self.mode != Mode::Nav
@@ -385,14 +395,38 @@ impl State {
     // プラグインは複数インスタンスで動きうるので、ここでは作らずに、できたタブの名前と位置を整えるだけにする。
     // 整えるのは、そのタブを今見ているクライアントのインスタンス(= NewTab を押したクライアント)だけ。
 
+    /// そのタブを今見ているクライアント。このインスタンスのクライアントは active で、
+    /// ほかのクライアントは other_focused_clients で分かる。
+    ///
+    /// プラグインはクライアントごとなどに複数のインスタンスで動き、インスタンスの「自分のクライアント」が
+    /// 実際に操作しているクライアントとは限らない(例: セッションを裏で作ったときのクライアント)。
+    /// そのため「自分のクライアントが見ているか」ではなく、誰が見ているかで判断する。
+    fn focusing_clients(&self, t: &TabInfo) -> Vec<ClientId> {
+        let mut out = t.other_focused_clients.clone();
+        if t.active {
+            out.push(get_plugin_ids().client_id);
+        }
+        out.sort();
+        out.dedup();
+        out
+    }
+
     fn adopt_new_tabs(&mut self) {
-        let pending: Vec<(usize, usize, NewTabKind)> = self
+        // 誰かが見ている新しいタブ(NewTab はそれを押したクライアントを新しいタブへ移す)を整える。
+        // どのインスタンスも同じ情報から同じ結果を出すので、複数のインスタンスが行っても結果は 1 つになる
+        let pending: Vec<(usize, usize, NewTabKind, Option<ClientId>)> = self
             .tabs
             .iter()
-            .filter(|t| t.active && !self.adopted.contains(&t.tab_id))
-            .filter_map(|t| new_tab_kind(&t.name).map(|k| (t.tab_id, t.position, k)))
+            .filter(|t| !self.adopted.contains(&t.tab_id))
+            .filter_map(|t| {
+                let who = self.focusing_clients(t);
+                if who.is_empty() {
+                    return None;
+                }
+                new_tab_kind(&t.name).map(|k| (t.tab_id, t.position, k, who.first().copied()))
+            })
             .collect();
-        for (tab_id, position, kind) in pending {
+        for (tab_id, position, kind, who) in pending {
             // 新しいタブのペインがまだ見えていなければ、次の更新で扱う(cwd が要るため)
             let Some(pane) = self.terminal_panes.get(&position) else { continue };
             let cwd = get_pane_cwd(PaneId::Terminal(*pane)).ok().map(|p| p.to_string_lossy().into_owned());
@@ -410,7 +444,9 @@ impl State {
                         .find(|n| !groups.contains(n))
                         .unwrap()
                 }
-                NewTabKind::InGroup => self.last_group.clone().unwrap_or_else(|| self.default_group.clone()),
+                NewTabKind::InGroup => who
+                    .and_then(|c| self.last_group.get(&c).cloned())
+                    .unwrap_or_else(|| self.default_group.clone()),
             };
             self.adopted.insert(tab_id);
             rename_tab_with_id(tab_id as u64, format!("{}{}{}", group, self.sep, title));

@@ -43,7 +43,7 @@ dotfiles の `setup.sh` が、次の 2 つと tab-groups の導入を行いま�
 2. `wk install-layout` で、`Ctrl q` 用のレイアウト `wk-claude.kdl` を作る。
 3. `wk install-hooks` で、`~/.claude/settings.json` に hook を足す。
 
-zellij の `config.kdl` には、`Ctrl q` を書いておきます。claude を起動するタブのレイアウト `wk-claude.kdl` は、`wk install-layout` が tab-groups のレイアウトから作ります(claude の引数は `config.toml` の `claude_args`)。できたタブは、tab-groups が `+tab` の名前を見て、今のグループの末尾に入れます。
+zellij の `config.kdl` には、`Ctrl q` を書いておきます。claude を起動するタブのレイアウト `wk-claude.kdl` は、`wk install-layout` が tab-groups のレイアウトから作ります(claude の引数は `config.toml` の `claude_args`)。このファイルが無いと zellij の設定そのものが読めなくなるので、dotfiles にはできあがったものをコミットしてあります(`claude_args` を変えたときは `wk install-layout` で作り直します)。できたタブは、tab-groups が `+tab` の名前を見て、今のグループの末尾に入れます。
 
 ```kdl
 bind "Ctrl q" { NewTab { layout "wk-claude"; name "+tab"; }; }
