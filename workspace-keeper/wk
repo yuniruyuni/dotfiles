@@ -6,6 +6,7 @@
   wk list      [SNAPSHOT]
   wk rename-tabs [--dry-run] [--current-pane]
   wk new [DIR] [-g GROUP] [-- CLAUDE_ARGS]
+  wk adopt [ID...] [--all] [-g GROUP]
   wk install-hooks
 
 個人用に作ったもので、無保証です。MIT License(同じフォルダの LICENSE を参照)。
@@ -19,6 +20,7 @@ import glob
 import json
 import os
 import re
+import shutil
 import signal
 import subprocess
 import sys
@@ -915,7 +917,9 @@ def kdl_str(s: str) -> str:
 
 def group_of(s: dict, snap_sessions: list[dict]) -> str:
     """保存時のタブ名に「グループ名:」があればそれ。旧形式(グループのタブにスタック)ならそのタブ名。
-    どちらでもなければ default_group。"""
+    どちらでもなければ default_group。adopt で group が指定されていればそれを使う。"""
+    if s.get("group"):
+        return s["group"]
     z = s.get("zellij") or {}
     g, _ = parse_tab(z.get("tab_name"))
     if g:
@@ -1461,6 +1465,99 @@ def cmd_install_hooks(a) -> int:
     return 0
 
 
+# ---------------------------------------------------------------- adopt
+
+def cmd_adopt(a) -> int:
+    """zellij の外で動いている claude を止め、zellij の中の新しいタブで --resume し直す。
+
+    止め方は save と同じ(SIGTERM、transcript の確認)、開き方は restore と同じ。
+    対象は引数(session id の先頭か pid)で選ぶ。無ければ 1 つならそれ、複数なら fzf で選ぶ(--all で全部)。"""
+    outside = [s for s in discover() if not s.get("zellij")]
+    self_pid = find_self_pid(outside)
+    if self_pid:
+        print("(この wk を動かしている claude 自身は対象にしません。シェルから実行してください)")
+        outside = [s for s in outside if s["pid"] != self_pid]
+    if not outside:
+        print("zellij の外で動いている claude はありません")
+        return 0
+
+    def label(s: dict) -> str:
+        t = conversation_title(s["session_id"]) or s.get("name") or ""
+        return f"{s['session_id'][:8]}  pid {s['pid']}  {s['cwd']}  {t}"
+
+    if a.ids:
+        chosen = [s for s in outside
+                  if any(s["session_id"].startswith(x) or str(s["pid"]) == x for x in a.ids)]
+        missing = [x for x in a.ids if not any(s["session_id"].startswith(x) or str(s["pid"]) == x
+                                                for s in outside)]
+        if missing:
+            sys.exit(f"zellij の外の claude に見つかりません: {' '.join(missing)}")
+    elif a.all or len(outside) == 1:
+        chosen = outside
+    elif shutil.which("fzf") and sys.stdin.isatty():
+        r = subprocess.run(["fzf", "--multi", "--layout=reverse", "--height=40%",
+                            "--header", "zellij に移す claude(Tab で複数選択、Enter で決定、Esc でやめる)"],
+                           input="\n".join(label(s) for s in outside), capture_output=True, text=True)
+        picked = {line.split()[0] for line in r.stdout.splitlines() if line.strip()}
+        chosen = [s for s in outside if s["session_id"][:8] in picked]
+        if not chosen:
+            return 0
+    else:
+        print("zellij の外で動いている claude が複数あります。session id の先頭か pid を指定してください(--all で全部):")
+        for s in outside:
+            print("  " + label(s))
+        return 2
+
+    group = a.group
+    if not group and os.environ.get("ZELLIJ"):
+        # zellij の中から実行したなら、今のタブのグループに入れる
+        zname, me = os.environ.get("ZELLIJ_SESSION_NAME"), os.environ.get("ZELLIJ_PANE_ID")
+        tab = next((p.get("tab_name") for p in zj_panes(zname or "")
+                    if not p.get("is_plugin") and str(p.get("id")) == me), None)
+        group = parse_tab(tab)[0]
+    group = group or default_group()
+
+    print(f"zellij に移す claude({group} グループへ):")
+    for s in chosen:
+        print("  " + label(s))
+    if a.dry_run:
+        return 0
+
+    # 応答中なら終わるまで待つ(save と同じ)
+    if not a.force:
+        deadline = time.time() + a.timeout
+        while True:
+            busy = [s for s in chosen if session_status(s["pid"]) == "busy"]
+            if not busy:
+                break
+            if time.time() > deadline:
+                print("応答中のまま時間切れです(--force で待たずに止めます)")
+                return 2
+            print(f"応答が終わるのを待っています... ({len(busy)} 件)", flush=True)
+            time.sleep(3)
+
+    fresh = {s["pid"]: s for s in discover()}
+    chosen = [fresh.get(s["pid"], s) for s in chosen]
+    for s in chosen:
+        s["group"] = group
+        stop_one(s)
+        mark = "ok" if s["stopped"] else f"FAILED: {s['error']}"
+        print(f"  stop {s['session_id'][:8]}  {mark}", flush=True)
+    ok = [s for s in chosen if s["stopped"]]
+    if not ok:
+        return 1
+
+    # 移すものだけのスナップショットを作り、restore で開く(再起動用の latest は変えない)
+    ts = dt.datetime.now().strftime("%Y%m%d-%H%M%S")
+    SNAP_DIR.mkdir(parents=True, exist_ok=True)
+    snap_path = SNAP_DIR / f"{ts}-adopt.json"
+    write_snapshot(snap_path, {"version": 1, "created_at": dt.datetime.now().isoformat(timespec="seconds"),
+                               "state": "saved", "kind": "adopt", "sessions": ok, "shell_tabs": []})
+    r = argparse.Namespace(snapshot=str(snap_path), dry_run=False, no_attach=a.no_attach, again=False,
+                           force=False, wait=a.wait, session=a.session)
+    return cmd_restore(r) or (1 if len(ok) < len(chosen) else 0)
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(prog="wk", description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -1505,6 +1602,18 @@ def main() -> int:
     p.add_argument("-g", "--group", help="group name; default: the group of the current tab")
     p.add_argument("claude_args", nargs=argparse.REMAINDER, help="extra args for claude (after --)")
     p.set_defaults(func=cmd_new)
+
+    p = sub.add_parser("adopt", help="move claude sessions running outside zellij into zellij tabs")
+    p.add_argument("ids", nargs="*", help="session id prefixes or pids (default: pick with fzf)")
+    p.add_argument("--all", action="store_true", help="move every claude running outside zellij")
+    p.add_argument("-g", "--group", help="group for the new tabs (default: the current tab's group)")
+    p.add_argument("-s", "--session", help="zellij session to open them in (default: as restore)")
+    p.add_argument("--dry-run", action="store_true")
+    p.add_argument("--force", action="store_true", help="do not wait for busy sessions")
+    p.add_argument("--timeout", type=float, default=600, help="seconds to wait for busy sessions")
+    p.add_argument("--wait", type=float, default=120, help="seconds to wait for them to start")
+    p.add_argument("--no-attach", action="store_true")
+    p.set_defaults(func=cmd_adopt)
 
     p = sub.add_parser("install-hooks", help="add the status hooks (wk hook) to ~/.claude/settings.json")
     p.add_argument("--command", help="path of wk to call (default: the bin/wk next to this script)")

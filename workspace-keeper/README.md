@@ -15,6 +15,7 @@ wk restore [SNAPSHOT] [--dry-run] [--no-attach] [--again] [--force] [-s SESSION]
 wk list [SNAPSHOT] | list --running
 wk new [DIR] [-g GROUP] [-- CLAUDE_ARGS]   # 今のグループの末尾に claude のタブを作る(Ctrl q から呼ぶ)
 wk rename-tabs [--dry-run] [--current-pane] [--all]
+wk adopt [ID...] [--all] [-g GROUP] [-s SESSION]   # zellij の外で動いている claude を zellij のタブへ移す
 wk install-hooks [--dry-run]   # ~/.claude/settings.json に状態マーク用の hook を足す(何度実行しても同じ)
 wk hook                  # Claude Code の hook から呼ぶ(stdin に hook の JSON)
 ```
@@ -93,6 +94,16 @@ bind "Ctrl q" {
     }
 }
 ```
+
+## adopt
+
+`wk adopt` は、zellij の外(普通の端末や IDE の端末など)で動き始めた claude を、zellij の中へ移します。
+
+1. 対象を選びます。session id の先頭か pid を指定するか、`--all` で全部にします。何も指定しないときは、1 つならそれを、複数なら fzf で選びます(Tab で複数選択)。
+2. save と同じく、応答中なら終わるまで待ってから止め、transcript が読めることを確かめます。元の端末の claude は終了します。
+3. restore と同じく、zellij の中の新しいタブで `--resume` します。グループは `-g` で指定したもの、無ければ zellij の中から実行したときは今のタブのグループ、それ以外は `default_group` です。
+
+再起動用のスナップショット(`latest`)は変えません。移したものの記録は `snapshots/<日時>-adopt.json` に残ります。`wk adopt` を実行している claude 自身は移せないので、シェルから実行してください。
 
 ## 状態マーク
 
