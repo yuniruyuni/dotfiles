@@ -153,7 +153,17 @@ keybinds clear-defaults=true {
         bind "Ctrl Super i" "Ctrl Alt i" { MessagePlugin "file:~/.config/zellij/plugins/claude-tabs.wasm" { name "new_group"; mode "nav"; }; }  // 新しいグループ(仮の名前 new)
         bind "Ctrl Super u" "Ctrl Alt u" { MessagePlugin "file:~/.config/zellij/plugins/claude-tabs.wasm" { name "rename_tab"; mode "nav"; }; }  // 今のタブの題名を変える
         bind "Ctrl Super y" "Ctrl Alt y" { MessagePlugin "file:~/.config/zellij/plugins/claude-tabs.wasm" { name "rename_group"; mode "nav"; }; }  // 今のグループの名前を変える
-        bind "Ctrl Super m" "Ctrl Alt m" { MessagePlugin "file:~/.config/zellij/plugins/claude-tabs.wasm" { name "move_tab"; mode "nav"; }; }  // 今のタブを別のグループへ移す
+        // 今のタブを別のグループへ移す(フローティングの fzf でグループを選ぶか、新しい名前を打つ)
+        bind "Ctrl Super m" "Ctrl Alt m" {
+            Run "/home/yuniruyuni/.local/bin/cc-resurrect" "move-tab" {
+                floating true
+                close_on_exit true
+                width "60%"
+                height "40%"
+                x "20%"
+                y "20%"
+            }
+        }
         // 右に分割して一時的なシェルを開く(exit か Ctrl d で閉じると分割も消える)
         bind "Ctrl y" { NewPane "right"; }
         // 今のグループの末尾に、claude を開いた新しいタブを作る
