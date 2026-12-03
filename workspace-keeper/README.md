@@ -108,7 +108,10 @@ bind "Ctrl q" {
 
 ## forks
 
-Claude Code の `/fork`(と `claude --bg`)は、会話を「裏のセッション」として Claude Code の常駐プロセスの下に立ち上げます。どの端末で開くかを決める設定は無いので、`wk forks` が、まだタブの無い裏のセッションを `claude attach <id>` のタブで開きます。
+Claude Code の `/fork`(と `claude --bg`)は、会話を「裏のセッション」として Claude Code の常駐プロセスの下に立ち上げます。どの端末で開くかを決める設定は無いので、wk がそれを `claude attach <id>` のタブで開きます。
+
+- `/fork` で作られた fork は、SessionStart の hook(`source: "fork"`)で検知して、自動でタブを開きます。
+- `wk forks` は、まだタブの無い裏のセッション(`claude --bg` で作ったものなど)をまとめて開きます。
 
 - fork 元のタブ(fork の名前「元の題名 ⑂ …」「元の題名 (2)」から探す)の直下に、子(`↳`)として置きます。題名は「⑂ …」「(2)」の部分だけにし、tab-groups のサイドバーではツリーで表示されます。元のタブが見つからなければ、今のタブのグループ(無ければ `default_group`)の末尾に置きます。`-g` でグループを指定したときも末尾です。
 - 題名は Claude Code が付けた fork の名前、状態マークは `claude agents --json` の状態(応答中・回答待ち)と hook の記録(完了・未読)から付けます。

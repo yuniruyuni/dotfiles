@@ -1412,7 +1412,7 @@ def refresh_fork_tab(zname: str, tab_id: int, ps: list[dict], focused: set[int],
     auto = load_auto_names()
     # fork は元の会話の題名を引き継ぐので、元と区別できる Claude Code の付けた名前(「⑂」「(2)」付き)を使う。
     # 元のタブの下(ツリーの子)にあるなら、元の名前の部分を省いた「⑂ …」「(2)」にする
-    name = fork_title(b.get("name") or conversation_title(sid) or fid, depth > 0)
+    name = fork_title(b.get("name") or conversation_title(sid) or fid, depth > 0, fid)
     custom = cur and cur not in auto and cur != name
     title = cur if (custom and not overwrite_custom) else name
     if title != cur:
@@ -1481,6 +1481,9 @@ def cmd_hook(a) -> int:
             kind = next((d.get("kind") for d in session_files() if d.get("sessionId") == sid), None)
             hook_log(f"SessionStart source={data.get('source')} kind={kind} session={sid[:8]} "
                      f"zellij={os.environ.get('ZELLIJ_SESSION_NAME') or '-'} cwd={data.get('cwd')}")
+            if data.get("source") == "fork" and kind == "bg":
+                # /fork で裏のセッションができた: fork 元のいる zellij セッションに、元のタブの子として開く
+                open_fork_tab(sid, os.environ.get("ZELLIJ_SESSION_NAME"))
             new = ""
         elif ev == "SessionEnd":
             set_status(sid, "")
@@ -1540,12 +1543,15 @@ def background_sessions() -> list[dict]:
     return [x for x in items if x.get("kind") == "background" and x.get("id")]
 
 
-FORK_NAME = re.compile(r"^(?P<parent>.+?) (?P<own>⑂ .*|\(\d+\))$")
+FORK_NAME = re.compile(r"^(?P<parent>.+?) (?P<own>⑂(?: .*)?|\(\d+\))$")
 
 
-def fork_title(name: str, as_child: bool) -> str:
+def fork_title(name: str, as_child: bool, fid: str = "") -> str:
     m = FORK_NAME.match(name)
-    return truncate(m.group("own") if (m and as_child) else name, pane_width())
+    own = m.group("own") if (m and as_child) else name
+    if own == "⑂" and fid:
+        own = f"⑂ {fid[:8]}"  # まだ中身の名前が無い fork(後で会話の題名が付けば hook が付け替える)
+    return truncate(own, pane_width())
 
 
 def cmd_forks(a) -> int:
@@ -1592,7 +1598,7 @@ def cmd_forks(a) -> int:
             depth = tab_depth(parent["name"]) + 1
         else:
             parent, depth = None, 0
-        tab_name = make_tab(group, "", fork_title(name, depth > 0), depth)
+        tab_name = make_tab(group, "", fork_title(name, depth > 0, b["id"]), depth)
         if a.dry_run:
             print(f"  + {tab_name}  (claude attach {b['id']}, {b.get('cwd')})")
             continue
@@ -1606,6 +1612,31 @@ def cmd_forks(a) -> int:
                 move_to_group_end(zname, int(tid), group)
         print(f"  + {tab_name}  (claude attach {b['id']})", flush=True)
     return 0
+
+
+def open_fork_tab(session_id: str, zname: str | None) -> None:
+    """hook から呼ぶ。fork の名前が付いて claude agents に出るまで少し待ってから、wk forks と同じ形で開く。"""
+    if not zname or zj_sessions().get(zname) != "active":
+        return
+    global _bg_cache
+    for _ in range(12):  # hook の timeout(10 秒)に収まるように
+        _bg_cache = None
+        b = next((x for x in background_sessions() if (x.get("sessionId") or "") == session_id), None)
+        if b and FORK_NAME.match(b.get("name") or ""):
+            break
+        time.sleep(0.5)
+    os.environ["ZELLIJ_SESSION_NAME"] = zname
+    a = argparse.Namespace(ids=[session_id], group=None, session=zname, dry_run=False)
+    try:
+        with open(os.devnull, "w") as devnull:
+            old = sys.stdout
+            sys.stdout = devnull
+            try:
+                cmd_forks(a)
+            finally:
+                sys.stdout = old
+    except SystemExit:
+        pass
 
 
 # ---------------------------------------------------------------- install-hooks
