@@ -1157,7 +1157,7 @@ def cmd_restore(a) -> int:
         items.append(t)
 
     def order(it: dict):
-        z = it.get("zellij") or (it if it["kind"] == "shell" else {})
+        z = it.get("zellij") or (it if it["kind"] != "claude" else {})  # シェルと fork のタブは自分が位置を持つ
         pos = z.get("tab_position")
         return (z.get("session") or "~", pos if pos is not None else 1 << 30, it["kind"] != "claude")
     items.sort(key=order)
