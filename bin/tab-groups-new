@@ -1,3 +1,0 @@
-#!/bin/bash
-# tab-groups: 今のグループの末尾に新しいタブを作る。本体は ../tab-groups/tab-groups-new
-exec "$(dirname "$(readlink -f "$0")")/../tab-groups/tab-groups-new" "$@"

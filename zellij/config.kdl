@@ -149,10 +149,10 @@ keybinds clear-defaults=true {
         bind "Ctrl Super l" "Ctrl Alt l" { MessagePlugin "file:~/.config/zellij/plugins/tab-groups.wasm" { name "next_group"; mode "nav"; }; }  // 次のグループ
         bind "Ctrl Super n" "Ctrl Alt n" { MessagePlugin "file:~/.config/zellij/plugins/tab-groups.wasm" { name "next"; mode "nav"; }; }  // グループ内の次のタブ(端で回り込む)
         bind "Ctrl Super p" "Ctrl Alt p" { MessagePlugin "file:~/.config/zellij/plugins/tab-groups.wasm" { name "prev"; mode "nav"; }; }  // グループ内の前のタブ(端で回り込む)
-        // 今のグループに新しいタブ / 新しいグループ(仮の名前 new)。タブを作る操作は、キー 1 回で 1 回だけ
-        // 実行される Run で行う(プラグインは複数インスタンスで動くので、プラグインから作ると重複する)
-        bind "Ctrl Super o" "Ctrl Alt o" { Run "tab-groups-new" { floating true; close_on_exit true; }; }
-        bind "Ctrl Super i" "Ctrl Alt i" { Run "tab-groups-new" "--group" { floating true; close_on_exit true; }; }
+        // 新しいタブ / 新しいグループ。zellij の NewTab で作り(キー 1 回で 1 回だけ実行される)、
+        // tab-groups が「+tab」「+group」の名前を見て、グループ名:ディレクトリ名に付け替えて並べる
+        bind "Ctrl Super o" "Ctrl Alt o" { NewTab { name "+tab"; }; }
+        bind "Ctrl Super i" "Ctrl Alt i" { NewTab { name "+group"; }; }
         bind "Ctrl Super u" "Ctrl Alt u" { MessagePlugin "file:~/.config/zellij/plugins/tab-groups.wasm" { name "rename_tab"; mode "nav"; }; }  // 今のタブの題名を変える
         bind "Ctrl Super y" "Ctrl Alt y" { MessagePlugin "file:~/.config/zellij/plugins/tab-groups.wasm" { name "rename_group"; mode "nav"; }; }  // 今のグループの名前を変える
         // 今のタブを別のグループへ移す(フローティングの fzf でグループを選ぶか、新しい名前を打つ)
@@ -168,13 +168,8 @@ keybinds clear-defaults=true {
         }
         // 右に分割して一時的なシェルを開く(exit か Ctrl d で閉じると分割も消える)
         bind "Ctrl y" { NewPane "right"; }
-        // 今のグループの末尾に、claude を開いた新しいタブを作る
-        bind "Ctrl q" {
-            Run "wk" "new" {
-                floating true
-                close_on_exit true
-            }
-        }
+        // 今のグループの末尾に、claude を開いた新しいタブを作る(レイアウト wk-claude は wk install-layout が作る)
+        bind "Ctrl q" { NewTab { layout "wk-claude"; name "+tab"; }; }
         bind "Alt i" { MoveTab "left"; }
         bind "Alt n" { NewPane; }
         bind "Alt o" { MoveTab "right"; }

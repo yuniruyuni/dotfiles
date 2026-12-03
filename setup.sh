@@ -121,6 +121,8 @@ link_to_repo "${SETTINGS_ROOT}/zellij" "$HOME/.config/zellij"
 
 # ------------ tab-groups (zellij plugin) / workspace-keeper (wk)
 # both are idempotent: install.sh rebuilds and overwrites the plugin and only
-# appends missing permissions; install-hooks only adds missing Claude Code hooks.
+# appends missing permissions; install-layout rewrites wk-claude.kdl only when it
+# changes; install-hooks only adds missing Claude Code hooks.
 "${SETTINGS_ROOT}/tab-groups/install.sh"
+"${SETTINGS_ROOT}/bin/wk" install-layout
 "${SETTINGS_ROOT}/bin/wk" install-hooks

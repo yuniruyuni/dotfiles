@@ -44,6 +44,10 @@ zellij のタブを、タブ名の「グループ名:題名」でグループに
   - 新しいタブ(`Ctrl+Cmd+O`)は、今のタブと同じグループに入ります。
   - どのタブも `Ctrl+Cmd+M` で好きなグループへ移せます。グループ名の変更は `Ctrl+Cmd+Y` です。
   - グループの無いタブ(`Tab #3` など)は、プラグインの設定 `default_group`(既定は `misc`)に入れて扱います。
+- 新しいタブは `NewTab` に `+tab` / `+group` という名前を付けて作ります。tab-groups がそれを見て、名前を「グループ名:作業ディレクトリ名」に付け替えます。
+  - `+tab`(と zellij 既定の `Tab #N`)は、直前に見ていたタブのグループの末尾に入れます。
+  - `+group` は、新しいグループ(`new`、`new2`、…)を作ります。
+  - レイアウトを指定した `NewTab { layout "…"; name "+tab"; }` でも同じです(workspace-keeper の `Ctrl q` は、これで claude のタブを作ります)。
 - 題名の先頭に状態マーク(既定は ⏳ 🔔 ✅。プラグインの設定 `busy` / `attention` / `done` で変更)があれば、バーのグループにも一番注意が必要なもの(🔔 > ✅ > ⏳)を出します。マークを付けるのは別のツールの役目です(workspace-keeper が Claude Code の状態を付けます)。
 
 ## 導入
@@ -54,7 +58,7 @@ zellij のタブを、タブ名の「グループ名:題名」でグループに
 - `~/.config/zellij/layouts/tab-groups.kdl`(サイドバー・題名・バーを並べたレイアウト)
 - `~/.cache/zellij/permissions.kdl` への権限の追記(細いサイドバーには許可の確認画面が収まらないため)
 
-タブの作成(`Ctrl+Cmd+O` / `I`)は同じフォルダの `tab-groups-new`、移動先の選択(`Ctrl+Cmd+M`)は `tab-groups-move`(fzf を使う)です。どちらも Python で、dotfiles では `bin/` から呼んでいます。
+移動先の選択(`Ctrl+Cmd+M`)は、同じフォルダの `tab-groups-move`(Python と fzf を使う)です。dotfiles では `bin/tab-groups-move` から呼んでいます。
 
 ## zellij の設定
 
@@ -74,8 +78,8 @@ keybinds {
     shared_except "locked" {
         bind "Ctrl Super n" "Ctrl Alt n" { MessagePlugin "file:~/.config/zellij/plugins/tab-groups.wasm" { name "next"; mode "nav"; }; }
         // ほかに prev / next_group / prev_group / rename_tab / rename_group
-        bind "Ctrl Super o" "Ctrl Alt o" { Run "tab-groups-new" { floating true; close_on_exit true; }; }
-        bind "Ctrl Super i" "Ctrl Alt i" { Run "tab-groups-new" "--group" { floating true; close_on_exit true; }; }
+        bind "Ctrl Super o" "Ctrl Alt o" { NewTab { name "+tab"; }; }
+        bind "Ctrl Super i" "Ctrl Alt i" { NewTab { name "+group"; }; }
         bind "Ctrl Super m" "Ctrl Alt m" { Run "tab-groups-move" { floating true; close_on_exit true; width "60%"; height "40%"; x "20%"; y "20%"; }; }
     }
 }
@@ -83,7 +87,7 @@ keybinds {
 
 zellij 0.46.1 で分かった制約と対処です。
 
-- zellij はプラグインを複数のインスタンスで動かすことがあり(接続中のクライアントごとなど)、プラグイン宛てのメッセージは全インスタンスに届きます。プラグインでタブを作ると、インスタンスの数だけタブができてしまいます。そのため、プラグインは何回実行されても同じ結果になる操作(移動・名前の変更)だけを受け持ち、タブの作成はキー 1 回で 1 回だけ実行される `Run` から `tab-groups-new` が行います。
+- zellij はプラグインを複数のインスタンスで動かすことがあり(接続中のクライアントごとなど)、プラグイン宛てのメッセージは全インスタンスに届きます。プラグインでタブを作ると、インスタンスの数だけタブができてしまいます。そのため、タブはキーの割り当ての `NewTab`(キー 1 回で 1 回だけ実行される)で作り、プラグインは名前と位置を整えるだけにしています。整えるのは、そのタブを今見ているクライアントのインスタンスだけです。
 
 - プラグインへのキー入力では日本語が壊れます(文字コードの下位 1 バイトしか届かない)。名前の入力には zellij 自身のタブ名の入力(RenameTab モード)を使っています。
 - `children` をプラグインのペインと同じ分割に直接置くと、新しいタブを作れなくなります。`children` は `pane { }` で包みます。

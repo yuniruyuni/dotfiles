@@ -54,6 +54,12 @@ struct State {
     hover_region: Option<Region>,
     hover_tab: Option<usize>,
     permitted: bool,
+    /// nav: 直前に見ていた(新しいタブの印が付いていない)タブのグループ。新しいタブをどのグループに入れるかに使う
+    last_group: Option<String>,
+    /// nav: タブの position ごとの、ターミナルのペイン ID(新しいタブの cwd を調べるのに使う)
+    terminal_panes: BTreeMap<usize, u32>,
+    /// nav: 整え終えた新しいタブ(同じタブを二度扱わないため)
+    adopted: std::collections::BTreeSet<usize>,
     /// nav: 名前の変更中の状態
     renaming: Option<Renaming>,
     /// tabs: zellij が右端に境界線の桁を取っているとき true(そのときは自分では縦線を描かない)
@@ -68,6 +74,30 @@ struct State {
 }
 
 register_plugin!(State);
+
+/// 新しいタブの印。キーの割り当てで zellij の NewTab にこの名前を付けると、nav が
+/// 「グループ名:作業ディレクトリ名」に付け替えて、グループの末尾へ動かす。
+/// - "+tab": 直前に見ていたタブのグループに入れる(zellij 既定の「Tab #N」も同じ扱い)
+/// - "+group": 新しいグループ(new, new2, …)を作る
+const NEW_TAB: &str = "+tab";
+const NEW_GROUP: &str = "+group";
+
+#[derive(PartialEq)]
+enum NewTabKind {
+    InGroup,
+    NewGroup,
+}
+
+fn new_tab_kind(name: &str) -> Option<NewTabKind> {
+    let n = name.trim();
+    if n == NEW_GROUP {
+        Some(NewTabKind::NewGroup)
+    } else if n == NEW_TAB || (n.starts_with("Tab #") && n[5..].chars().all(|c| c.is_ascii_digit())) {
+        Some(NewTabKind::InGroup)
+    } else {
+        None
+    }
+}
 
 /// グループ名の入力中に、タブ名の先頭に置く印
 const EDIT_MARK: &str = "✎";
@@ -150,13 +180,29 @@ impl ZellijPlugin for State {
             Event::TabUpdate(tabs) => {
                 self.tabs = tabs;
                 self.tabs.sort_by_key(|t| t.position);
+                if self.mode == Mode::Nav {
+                    self.adopt_new_tabs();
+                }
                 if let Some(t) = self.tabs.iter().find(|t| t.active) {
-                    let g = self.split(&t.name).0;
-                    self.last_in_group.insert(g, t.tab_id);
+                    if new_tab_kind(&t.name).is_none() {
+                        let g = self.split(&t.name).0;
+                        self.last_in_group.insert(g.clone(), t.tab_id);
+                        self.last_group = Some(g);
+                    }
                 }
                 self.mode != Mode::Nav
             }
             Event::PaneUpdate(manifest) => {
+                if self.mode == Mode::Nav {
+                    self.terminal_panes = manifest
+                        .panes
+                        .iter()
+                        .filter_map(|(pos, ps)| {
+                            ps.iter().find(|p| !p.is_plugin && !p.is_floating).map(|p| (*pos, p.id))
+                        })
+                        .collect();
+                    self.adopt_new_tabs();
+                }
                 let me = get_plugin_ids().plugin_id;
                 let all: Vec<&PaneInfo> = manifest.panes.values().flatten().collect();
                 let mine = all.iter().find(|p| p.is_plugin && p.id == me);
@@ -330,6 +376,60 @@ impl State {
             .or(list.first());
         if let Some(t) = target {
             self.switch_to(t);
+        }
+    }
+
+    // ------------------------------------------------ 新しいタブ
+    //
+    // タブはキーの割り当ての NewTab で作る(zellij がキー 1 回につき 1 回だけ実行する)。
+    // プラグインは複数インスタンスで動きうるので、ここでは作らずに、できたタブの名前と位置を整えるだけにする。
+    // 整えるのは、そのタブを今見ているクライアントのインスタンス(= NewTab を押したクライアント)だけ。
+
+    fn adopt_new_tabs(&mut self) {
+        let pending: Vec<(usize, usize, NewTabKind)> = self
+            .tabs
+            .iter()
+            .filter(|t| t.active && !self.adopted.contains(&t.tab_id))
+            .filter_map(|t| new_tab_kind(&t.name).map(|k| (t.tab_id, t.position, k)))
+            .collect();
+        for (tab_id, position, kind) in pending {
+            // 新しいタブのペインがまだ見えていなければ、次の更新で扱う(cwd が要るため)
+            let Some(pane) = self.terminal_panes.get(&position) else { continue };
+            let cwd = get_pane_cwd(PaneId::Terminal(*pane)).ok().map(|p| p.to_string_lossy().into_owned());
+            let title = cwd
+                .as_deref()
+                .and_then(|c| c.trim_end_matches('/').rsplit('/').next())
+                .filter(|s| !s.is_empty())
+                .unwrap_or("shell")
+                .to_string();
+            let group = match kind {
+                NewTabKind::NewGroup => {
+                    let groups = self.groups();
+                    (1..)
+                        .map(|i| if i == 1 { "new".to_string() } else { format!("new{}", i) })
+                        .find(|n| !groups.contains(n))
+                        .unwrap()
+                }
+                NewTabKind::InGroup => self.last_group.clone().unwrap_or_else(|| self.default_group.clone()),
+            };
+            self.adopted.insert(tab_id);
+            rename_tab_with_id(tab_id as u64, format!("{}{}{}", group, self.sep, title));
+            // 同じグループの最後のタブの次へ(新しいグループなら末尾のまま)
+            let last = self
+                .tabs
+                .iter()
+                .filter(|t| t.tab_id != tab_id && self.split(&t.name).0 == group)
+                .map(|t| t.position)
+                .max();
+            if let Some(l) = last {
+                let target = if l < position { l + 1 } else { l };
+                if target != position {
+                    run_action(
+                        Action::MoveTabToPosition { id: tab_id as u64, position: target as u64 },
+                        BTreeMap::new(),
+                    );
+                }
+            }
         }
     }
 
