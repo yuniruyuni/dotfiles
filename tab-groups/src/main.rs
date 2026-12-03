@@ -55,6 +55,8 @@ struct State {
     permitted: bool,
     /// nav: タブの position ごとの、画面に出ているこのプラグインのインスタンスの ID
     visible_ids: BTreeMap<usize, u32>,
+    /// nav: 最後に受けたキーの操作と時刻(同じキーが二重に届いたときに 1 回にするため)
+    last_key: Option<(String, std::time::Instant)>,
     /// nav: 名前の変更中の状態
     renaming: Option<Renaming>,
     /// tabs: zellij が右端に境界線の桁を取っているとき true(そのときは自分では縦線を描かない)
@@ -214,6 +216,17 @@ impl ZellijPlugin for State {
         }
         if self.mode != Mode::Nav {
             return false;
+        }
+        // `claude attach` などのペインにいると、1 回のキー入力が 0.03 秒ほどの差で二重に届くことがある。
+        // 人が同じキーをこの間隔で 2 回押すことは無いので、0.15 秒以内に届いた同じ操作は 1 回とみなす
+        if msg.source == PipeSource::Keybind {
+            let now = std::time::Instant::now();
+            if let Some((name, at)) = &self.last_key {
+                if *name == msg.name && now.duration_since(*at).as_millis() < 150 {
+                    return false;
+                }
+            }
+            self.last_key = Some((msg.name.clone(), now));
         }
         match msg.name.as_str() {
             "next" => self.step_tab(1),
