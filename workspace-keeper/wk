@@ -7,6 +7,7 @@
   wk rename-tabs [--dry-run] [--current-pane]
   wk new [DIR] [-g GROUP] [-- CLAUDE_ARGS]
   wk adopt [ID...] [--all] [-g GROUP]
+  wk forks [ID...] [-g GROUP]
   wk install-hooks
 
 個人用に作ったもので、無保証です。MIT License(同じフォルダの LICENSE を参照)。
@@ -365,6 +366,17 @@ def discover() -> list[dict]:
     return found
 
 
+def session_files() -> list[dict]:
+    """~/.claude/sessions/*.json の中身(読めないものは飛ばす)。"""
+    out = []
+    for f in SESSIONS_DIR.glob("*.json"):
+        try:
+            out.append(json.loads(f.read_text()))
+        except (OSError, ValueError):
+            pass
+    return out
+
+
 def session_status(pid: int) -> str | None:
     try:
         return json.loads((SESSIONS_DIR / f"{pid}.json").read_text()).get("status")
@@ -475,6 +487,9 @@ def stop_one(s: dict, term_timeout: float = 10.0) -> None:
         s["stopped"] = True
 
 
+ATTACH_RE = re.compile(r"(?:^|/)claude\s+attach\s+(\S+)")
+
+
 def shell_tabs_of(zname: str, claude_panes: set[int]) -> tuple[list[dict], set[int]]:
     """zellij セッションの、claude のいないタブ(シェルのタブ)の記録と、記録済みとして閉じてよいペイン。
 
@@ -492,8 +507,15 @@ def shell_tabs_of(zname: str, claude_panes: set[int]) -> tuple[list[dict], set[i
             closable |= ids - claude_panes
             continue
         first = min(ps, key=lambda p: (p.get("pane_y", 0), p.get("pane_x", 0)))
-        records.append({"session": zname, "tab_id": tab_id, "tab_position": first.get("tab_position"),
-                        "tab_name": first.get("tab_name"), "cwd": first.get("pane_cwd") or str(HOME)})
+        rec = {"session": zname, "tab_id": tab_id, "tab_position": first.get("tab_position"),
+               "tab_name": first.get("tab_name"), "cwd": first.get("pane_cwd") or str(HOME), "kind": "shell"}
+        for p in ps:
+            m = ATTACH_RE.search(p.get("pane_command") or "")
+            if m:
+                # /fork などで作られた裏のセッションを `claude attach` で見ているタブ
+                rec.update(kind="fork", fork_id=m.group(1))
+                break
+        records.append(rec)
         closable |= ids
     return records, closable
 
@@ -603,7 +625,8 @@ def cmd_save(a) -> int:
         shell_tabs += recs
         closable[zname] = cl
     for t in shell_tabs:
-        print(f"  shell tab  {t['session']}#tab{t['tab_position']}  {t['tab_name']}  ({t['cwd']})")
+        what = f"fork {t['fork_id']}" if t.get("kind") == "fork" else "shell"
+        print(f"  {what} tab  {t['session']}#tab{t['tab_position']}  {t['tab_name']}  ({t['cwd']})")
     snap = {"version": 1, "created_at": dt.datetime.now().isoformat(timespec="seconds"),
             "state": "stopping", "sessions": sessions, "shell_tabs": shell_tabs}
     write_snapshot(snap_path, snap)
@@ -617,6 +640,13 @@ def cmd_save(a) -> int:
         print(f"  stop {s.get('name') or s['session_id'][:8]:<22} {mark}", flush=True)
     write_snapshot(snap_path, snap)
 
+    # fork(裏のセッション)は claude stop で止める。会話は残り、claude attach で開き直せる
+    for t in shell_tabs:
+        if t.get("kind") == "fork":
+            r = subprocess.run(["claude", "stop", t["fork_id"]], env=clean_env(), capture_output=True, text=True)
+            t["stopped"] = r.returncode == 0
+            print(f"  stop fork {t['fork_id']:<17} {'ok' if t['stopped'] else 'FAILED: ' + (r.stderr or r.stdout).strip()[:80]}",
+                  flush=True)
     for m in cleanup_zellij([s for s in others if s["stopped"]], closable):
         print(f"  {m}")
 
@@ -894,6 +924,11 @@ def tab_kdl(it: dict, focus: bool = False) -> str:
     head = f"    tab name={kdl_str(it['restore_tab_name'])} cwd={kdl_str(it['cwd'])}{f} {{\n"
     if it["kind"] == "shell":
         return head + "        pane\n    }"
+    if it["kind"] == "fork":
+        return (head + f"        pane command=\"claude\" {{\n"
+                f"            args \"attach\" {kdl_str(it['fork_id'])}\n"
+                f"        }}\n"
+                f"    }}")
     args = " ".join(kdl_str(x) for x in it["args"] + ["--resume", it["session_id"]])
     return (head + f"        pane command=\"claude\" {{\n"
             f"            args {args}\n"
@@ -1076,7 +1111,7 @@ def cmd_restore(a) -> int:
         title = strip_mark(title) or ""
         if not title or GENERIC_TAB.match(title):
             title = os.path.basename(t["cwd"].rstrip("/")) or "shell"
-        t["kind"] = "shell"
+        t["kind"] = t.get("kind") or "shell"
         t["restore_group"] = g or default_group()
         t["restore_tab_name"] = make_tab(t["restore_group"], "", title)
         items.append(t)
@@ -1084,7 +1119,7 @@ def cmd_restore(a) -> int:
     def order(it: dict):
         z = it.get("zellij") or (it if it["kind"] == "shell" else {})
         pos = z.get("tab_position")
-        return (z.get("session") or "~", pos if pos is not None else 1 << 30, it["kind"] == "shell")
+        return (z.get("session") or "~", pos if pos is not None else 1 << 30, it["kind"] != "claude")
     items.sort(key=order)
 
     current = os.environ.get("ZELLIJ_SESSION_NAME") if os.environ.get("ZELLIJ") else None
@@ -1098,7 +1133,7 @@ def cmd_restore(a) -> int:
         print(f"zellij session '{zname}':")
         for it in items:
             run = ("claude " + " ".join(it["args"] + ["--resume", it["session_id"]])) if it["kind"] == "claude" \
-                else "(shell)"
+                else f"claude attach {it['fork_id']}" if it["kind"] == "fork" else "(shell)"
             print(f"  tab '{it['restore_tab_name']}': cd {it['cwd']} && {run}")
         return 0
 
@@ -1119,7 +1154,8 @@ def cmd_restore(a) -> int:
     if state == "active":
         # 既存セッションに足す: 1 つずつ新しいタブで開き、そのグループの末尾へ動かす
         for it in items:
-            cmd = ["--", "claude"] + it["args"] + ["--resume", it["session_id"]] if it["kind"] == "claude" else []
+            cmd = (["--", "claude"] + it["args"] + ["--resume", it["session_id"]] if it["kind"] == "claude"
+                   else ["--", "claude", "attach", it["fork_id"]] if it["kind"] == "fork" else [])
             out = zj("action", "new-tab", "--no-focus", "-n", it["restore_tab_name"], "-c", it["cwd"],
                      *cmd, session=zname)
             tid = out.strip().splitlines()[-1] if out.strip() else ""
@@ -1186,7 +1222,8 @@ def cmd_list(a) -> int:
     for t in snap.get("shell_tabs") or []:
         where = f"{t['session']}#tab{t.get('tab_position')}"
         flag = "restored" if t.get("restored_at") else ""
-        print(f"  {where:<28} {'(shell) ' + (t.get('tab_name') or ''):<22} {'':8}  {t['cwd']}  {flag}")
+        what = f"(fork {t['fork_id']}) " if t.get("kind") == "fork" else "(shell) "
+        print(f"  {where:<28} {what + (t.get('tab_name') or ''):<22} {'':8}  {t['cwd']}  {flag}")
     for s in snap["sessions"]:
         if s.get("error"):
             print(f"  error {s['session_id'][:8]}: {s['error']}")
@@ -1235,6 +1272,7 @@ def refresh_tabs(targets: list[str], pane_id: int | None = None, overwrite_custo
                 continue
             cps = [pnl for pnl in ps if (zname, pnl["id"]) in by_pane]
             if not cps:
+                refresh_fork_tab(zname, tab_id, ps, focused, overwrite_custom, width, dry_run, quiet, new_auto)
                 continue
             old = ps[0].get("tab_name") or ""
             states = []
@@ -1300,6 +1338,50 @@ def refresh_tabs(targets: list[str], pane_id: int | None = None, overwrite_custo
         remember_auto_names(new_auto)
 
 
+_bg_cache: list[dict] | None = None
+
+
+def refresh_fork_tab(zname: str, tab_id: int, ps: list[dict], focused: set[int], overwrite_custom: bool,
+                     width: int | None, dry_run: bool, quiet: bool, new_auto: set[str]) -> None:
+    """`claude attach <id>` のタブ(fork などの裏のセッション)に、状態マークと題名を付ける。"""
+    global _bg_cache
+    fid = next((m.group(1) for p in ps for m in [ATTACH_RE.search(p.get("pane_command") or "")] if m), None)
+    if not fid:
+        return
+    if _bg_cache is None:
+        _bg_cache = background_sessions()
+    b = next((x for x in _bg_cache if x["id"] == fid or (x.get("sessionId") or "").startswith(fid)), None)
+    if b is None:
+        return
+    sid = b.get("sessionId") or ""
+    # 応答中・回答待ちは claude agents の今の状態を、それ以外(完了・未読)は hook が記録した状態を使う
+    st = {"working": "busy", "blocked": "attention"}.get(b.get("state") or "", "")
+    if not st and sid:
+        st = get_status(sid)
+        if st == "busy":
+            st = ""  # 応答中のまま止まった記録は古い
+    if st == "done" and any(p["id"] in focused for p in ps):
+        st = ""
+        if not dry_run and sid:
+            set_status(sid, "")
+    old = ps[0].get("tab_name") or ""
+    g, cur = parse_tab(old)
+    cur = strip_mark(cur) or ""
+    auto = load_auto_names()
+    # fork は元の会話の題名を引き継ぐので、元と区別できる Claude Code の付けた名前(「⑂」「(2)」付き)を優先する
+    name = truncate(b.get("name") or conversation_title(sid) or fid, width or pane_width())
+    custom = cur and cur not in auto and cur != truncate(b.get("name") or "", width or pane_width())
+    title = cur if (custom and not overwrite_custom) else name
+    if title != cur:
+        new_auto.add(title)
+    new = make_tab(g or default_group(), st, title)
+    if new != old:
+        if not quiet or dry_run:
+            print(f"  {zname} tab: '{old}' -> '{new}'")
+        if not dry_run:
+            zj("action", "rename-tab-by-id", str(tab_id), new, session=zname, check=False)
+
+
 def cmd_rename_tabs(a) -> int:
     pane_id = a.pane_id
     zsess = a.zellij_session
@@ -1352,6 +1434,10 @@ def cmd_hook(a) -> int:
         elif ev == "Stop":
             new = "done"
         elif ev == "SessionStart":
+            # fork などで裏のセッション(bg)が起動したときに呼ばれるかを調べるための記録
+            kind = next((d.get("kind") for d in session_files() if d.get("sessionId") == sid), None)
+            hook_log(f"SessionStart source={data.get('source')} kind={kind} session={sid[:8]} "
+                     f"zellij={os.environ.get('ZELLIJ_SESSION_NAME') or '-'} cwd={data.get('cwd')}")
             new = ""
         elif ev == "SessionEnd":
             set_status(sid, "")
@@ -1364,6 +1450,9 @@ def cmd_hook(a) -> int:
         zsess = os.environ.get("ZELLIJ_SESSION_NAME")
         if zsess:
             refresh_tabs([zsess], quiet=True)
+        else:
+            # fork などの裏のセッションは zellij の外で動いている。それを attach しているタブを探して更新する
+            refresh_tabs([n for n, st in zj_sessions().items() if st == "active"], quiet=True)
     except Exception as e:  # noqa: BLE001
         hook_log(f"error {e!r}")
     return 0
@@ -1393,6 +1482,73 @@ def cmd_new(a) -> int:
     tid = out.strip().splitlines()[-1] if out.strip() else ""
     if tid.isdigit():
         move_to_group_end(zname, int(tid), group)
+    return 0
+
+
+# ---------------------------------------------------------------- forks
+
+def background_sessions() -> list[dict]:
+    """claude agents --json のうち、裏で動いているセッション(/fork や claude --bg で作られたもの)。"""
+    r = subprocess.run(["claude", "agents", "--json"], env=clean_env(), capture_output=True, text=True)
+    try:
+        items = json.loads(r.stdout or "[]")
+    except ValueError:
+        return []
+    return [x for x in items if x.get("kind") == "background" and x.get("id")]
+
+
+FORK_NAME = re.compile(r"^(?P<parent>.+?)(?: ⑂ .*| \(\d+\))$")
+
+
+def cmd_forks(a) -> int:
+    """裏で動いているセッション(/fork など)のうち、まだ zellij のタブが無いものを、
+    `claude attach <id>` のタブで開く。グループは fork 元のタブ(名前で探す)と同じにする。"""
+    zname = a.session or (os.environ.get("ZELLIJ_SESSION_NAME") if os.environ.get("ZELLIJ") else None) \
+        or load_config().get("session_name")
+    if not zname:
+        active = [n for n, st in zj_sessions().items() if st == "active"]
+        if len(active) != 1:
+            sys.exit("どの zellij セッションに開くか決められません。-s で指定してください")
+        zname = active[0]
+    panes = zj_terminal_panes(zname)
+    shown = set()
+    for p in panes:
+        m = ATTACH_RE.search(p.get("pane_command") or "")
+        if m:
+            shown.add(m.group(1))
+    bgs = [b for b in background_sessions()
+           if b["id"] not in shown and b.get("sessionId") not in shown
+           and (not a.ids or any(b["id"].startswith(x) or (b.get("sessionId") or "").startswith(x) for x in a.ids))]
+    if not bgs:
+        print("タブの無い fork(裏のセッション)はありません")
+        return 0
+
+    # fork 元を名前で探す: fork の名前は「元の名前 ⑂ …」「元の名前 (2)」
+    tabs = list_tabs(zname)
+    by_title = {}
+    for t in tabs:
+        g, title = parse_tab(t["name"])
+        by_title.setdefault(strip_mark(title) or "", g or default_group())
+    cur_group = None
+    if os.environ.get("ZELLIJ") and os.environ.get("ZELLIJ_SESSION_NAME") == zname:
+        me = os.environ.get("ZELLIJ_PANE_ID")
+        cur = next((p.get("tab_name") for p in panes if str(p.get("id")) == me), None)
+        cur_group = parse_tab(cur)[0]
+
+    for b in bgs:
+        name = b.get("name") or b["id"]
+        m = FORK_NAME.match(name)
+        group = a.group or (by_title.get(m.group("parent")) if m else None) or cur_group or default_group()
+        tab_name = make_tab(group, "", truncate(name, pane_width()))
+        if a.dry_run:
+            print(f"  + {tab_name}  (claude attach {b['id']}, {b.get('cwd')})")
+            continue
+        out = zj("action", "new-tab", "--no-focus", "-n", tab_name, "-c", b.get("cwd") or str(HOME),
+                 "--", "claude", "attach", b["id"], session=zname)
+        tid = out.strip().splitlines()[-1] if out.strip() else ""
+        if tid.isdigit():
+            move_to_group_end(zname, int(tid), group)
+        print(f"  + {tab_name}  (claude attach {b['id']})", flush=True)
     return 0
 
 
@@ -1614,6 +1770,13 @@ def main() -> int:
     p.add_argument("--wait", type=float, default=120, help="seconds to wait for them to start")
     p.add_argument("--no-attach", action="store_true")
     p.set_defaults(func=cmd_adopt)
+
+    p = sub.add_parser("forks", help="open background sessions (/fork, claude --bg) as zellij tabs")
+    p.add_argument("ids", nargs="*", help="only these (id or session id prefixes)")
+    p.add_argument("-g", "--group", help="group for the new tabs (default: the fork's parent tab's group)")
+    p.add_argument("-s", "--session", help="zellij session (default: the current one)")
+    p.add_argument("--dry-run", action="store_true")
+    p.set_defaults(func=cmd_forks)
 
     p = sub.add_parser("install-hooks", help="add the status hooks (wk hook) to ~/.claude/settings.json")
     p.add_argument("--command", help="path of wk to call (default: the bin/wk next to this script)")

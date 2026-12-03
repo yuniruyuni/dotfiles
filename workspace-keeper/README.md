@@ -16,6 +16,7 @@ wk list [SNAPSHOT] | list --running
 wk new [DIR] [-g GROUP] [-- CLAUDE_ARGS]   # 今のグループの末尾に claude のタブを作る(Ctrl q から呼ぶ)
 wk rename-tabs [--dry-run] [--current-pane] [--all]
 wk adopt [ID...] [--all] [-g GROUP] [-s SESSION]   # zellij の外で動いている claude を zellij のタブへ移す
+wk forks [ID...] [-g GROUP]   # /fork などの裏のセッションを claude attach のタブで開く
 wk install-hooks [--dry-run]   # ~/.claude/settings.json に状態マーク用の hook を足す(何度実行しても同じ)
 wk hook                  # Claude Code の hook から呼ぶ(stdin に hook の JSON)
 ```
@@ -104,6 +105,14 @@ bind "Ctrl q" {
 3. restore と同じく、zellij の中の新しいタブで `--resume` します。グループは `-g` で指定したもの、無ければ zellij の中から実行したときは今のタブのグループ、それ以外は `default_group` です。
 
 再起動用のスナップショット(`latest`)は変えません。移したものの記録は `snapshots/<日時>-adopt.json` に残ります。`wk adopt` を実行している claude 自身は移せないので、シェルから実行してください。
+
+## forks
+
+Claude Code の `/fork`(と `claude --bg`)は、会話を「裏のセッション」として Claude Code の常駐プロセスの下に立ち上げます。どの端末で開くかを決める設定は無いので、`wk forks` が、まだタブの無い裏のセッションを `claude attach <id>` のタブで開きます。
+
+- グループは fork 元のタブと同じにします(fork の名前「元の題名 ⑂ …」「元の題名 (2)」から元のタブを探す)。見つからなければ今のタブのグループ、それも無ければ `default_group` です。`-g` で指定もできます。
+- 題名は Claude Code が付けた fork の名前、状態マークは `claude agents --json` の状態(応答中・回答待ち)と hook の記録(完了・未読)から付けます。
+- save は fork のタブも記録し、`claude stop <id>` で止めます(会話は残ります)。restore は `claude attach <id>` のタブで開き直します。
 
 ## 状態マーク
 
