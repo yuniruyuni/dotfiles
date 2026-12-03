@@ -898,9 +898,30 @@ def parse_tab(name: str | None) -> tuple[str | None, str]:
     return None, name.strip()
 
 
-def make_tab(group: str, state: str, title: str) -> str:
+CHILD_MARK = "↳"  # 題名の先頭のこの印の数がツリーの深さ(tab-groups が直前のタブの子として線でつなぐ)
+
+
+def split_tree(title: str) -> tuple[int, str]:
+    """題名を (ツリーの深さ, ↳ を除いた題名) に分ける。"""
+    rest, depth = title.lstrip(), 0
+    while rest.startswith(CHILD_MARK):
+        depth += 1
+        rest = rest[len(CHILD_MARK):].lstrip()
+    return depth, rest
+
+
+def make_tab(group: str, state: str, title: str, depth: int = 0) -> str:
     mk = marks().get(state) or ""
-    return f"{group}{sep()}{mk + ' ' if mk else ''}{title}"
+    return f"{group}{sep()}{(CHILD_MARK + ' ') * depth}{mk + ' ' if mk else ''}{title}"
+
+
+def tab_depth(name: str | None) -> int:
+    return split_tree(parse_tab(name)[1])[0]
+
+
+def tab_title(name: str | None) -> str:
+    """タブ名から、グループ・ツリーの印・状態マークを除いた題名。"""
+    return strip_mark(split_tree(parse_tab(name)[1])[1]) or ""
 
 
 def layout_file() -> Path | None:
@@ -975,8 +996,8 @@ def restore_title(s: dict) -> tuple[str, bool]:
     """復元するタブの題名と、それが自分で付けたものかどうか。
     自分で付けた題名 > 会話の題名 > claude のセッション名。"""
     z = s.get("zellij") or {}
-    g, t = parse_tab(z.get("tab_name"))
-    t = strip_mark(t) or ""
+    g = parse_tab(z.get("tab_name"))[0]
+    t = tab_title(z.get("tab_name"))
     if g and t and t not in load_auto_names() and t != "claude" and t != os.path.basename(s["cwd"].rstrip("/")):
         return t, True
     return (conversation_title(s["session_id"]) or clean_title(strip_mark(z.get("title")))
@@ -995,6 +1016,24 @@ def move_to_group_end(zname: str, tab_id: int, group: str) -> None:
         target = len(tabs) - 1  # 新しいグループは末尾へ
     else:
         target = max(same) + 1 if max(same) < pos[tab_id] else max(same)
+    step = "left" if target < pos[tab_id] else "right"
+    for _ in range(abs(pos[tab_id] - target)):
+        zj("action", "move-tab", "-t", str(tab_id), step, session=zname, check=False)
+
+
+def move_under(zname: str, tab_id: int, parent_id: int) -> None:
+    """tab_id のタブを、parent_id のタブの子孫(直後に続く、より深いタブ)の後ろへ動かす。"""
+    tabs = list_tabs(zname)
+    pos = {t["id"]: t["pos"] for t in tabs}
+    if tab_id not in pos or parent_id not in pos:
+        return
+    order = sorted((t for t in tabs if t["id"] != tab_id), key=lambda t: t["pos"])
+    i = next(k for k, t in enumerate(order) if t["id"] == parent_id)
+    pd = tab_depth(order[i]["name"])
+    j = i + 1
+    while j < len(order) and tab_depth(order[j]["name"]) > pd:
+        j += 1
+    target = j  # 自分を除いた並びでの差し込み位置 = 動かした後の位置
     step = "left" if target < pos[tab_id] else "right"
     for _ in range(abs(pos[tab_id] - target)):
         zj("action", "move-tab", "-t", str(tab_id), step, session=zname, check=False)
@@ -1104,16 +1143,17 @@ def cmd_restore(a) -> int:
         title = title if custom else truncate(title, pane_width())
         s["restore_title"] = title
         s["restore_custom"] = custom
-        s["restore_tab_name"] = make_tab(s["restore_group"], "", title)
+        s["restore_tab_name"] = make_tab(s["restore_group"], "", title,
+                                         tab_depth((s.get("zellij") or {}).get("tab_name")))
         items.append(s)
     for t in shells:
-        g, title = parse_tab(t.get("tab_name"))
-        title = strip_mark(title) or ""
+        g = parse_tab(t.get("tab_name"))[0]
+        title = tab_title(t.get("tab_name"))
         if not title or GENERIC_TAB.match(title):
             title = os.path.basename(t["cwd"].rstrip("/")) or "shell"
         t["kind"] = t.get("kind") or "shell"
         t["restore_group"] = g or default_group()
-        t["restore_tab_name"] = make_tab(t["restore_group"], "", title)
+        t["restore_tab_name"] = make_tab(t["restore_group"], "", title, tab_depth(t.get("tab_name")))
         items.append(t)
 
     def order(it: dict):
@@ -1316,8 +1356,9 @@ def refresh_tabs(targets: list[str], pane_id: int | None = None, overwrite_custo
                         zj("action", "rename-tab-by-id", str(tab_id), new, session=zname, check=False)
                 continue
             first = by_pane[(zname, cps[0]["id"])]
-            g, cur = parse_tab(old)
-            cur = strip_mark(cur) or ""
+            g = parse_tab(old)[0]
+            cur = tab_title(old)
+            depth = tab_depth(old)
             group = g or default_group()
             basename = os.path.basename(first["cwd"].rstrip("/"))
             custom = (cur and cur not in auto and cur not in ("claude", basename)
@@ -1328,7 +1369,7 @@ def refresh_tabs(targets: list[str], pane_id: int | None = None, overwrite_custo
                 t = conversation_title(first["session_id"]) or clean_title(strip_mark(cps[0].get("title")))
                 title = truncate(t, width or pane_width()) if t else (cur or "claude")
                 new_auto.add(title)
-            new = make_tab(group, st, title)
+            new = make_tab(group, st, title, depth)
             if new != old:
                 if not quiet or dry_run:
                     print(f"  {zname} tab: '{old}' -> '{new}'")
@@ -1365,16 +1406,18 @@ def refresh_fork_tab(zname: str, tab_id: int, ps: list[dict], focused: set[int],
         if not dry_run and sid:
             set_status(sid, "")
     old = ps[0].get("tab_name") or ""
-    g, cur = parse_tab(old)
-    cur = strip_mark(cur) or ""
+    g = parse_tab(old)[0]
+    cur = tab_title(old)
+    depth = tab_depth(old)
     auto = load_auto_names()
-    # fork は元の会話の題名を引き継ぐので、元と区別できる Claude Code の付けた名前(「⑂」「(2)」付き)を優先する
-    name = truncate(b.get("name") or conversation_title(sid) or fid, width or pane_width())
-    custom = cur and cur not in auto and cur != truncate(b.get("name") or "", width or pane_width())
+    # fork は元の会話の題名を引き継ぐので、元と区別できる Claude Code の付けた名前(「⑂」「(2)」付き)を使う。
+    # 元のタブの下(ツリーの子)にあるなら、元の名前の部分を省いた「⑂ …」「(2)」にする
+    name = fork_title(b.get("name") or conversation_title(sid) or fid, depth > 0)
+    custom = cur and cur not in auto and cur != name
     title = cur if (custom and not overwrite_custom) else name
     if title != cur:
         new_auto.add(title)
-    new = make_tab(g or default_group(), st, title)
+    new = make_tab(g or default_group(), st, title, depth)
     if new != old:
         if not quiet or dry_run:
             print(f"  {zname} tab: '{old}' -> '{new}'")
@@ -1497,7 +1540,12 @@ def background_sessions() -> list[dict]:
     return [x for x in items if x.get("kind") == "background" and x.get("id")]
 
 
-FORK_NAME = re.compile(r"^(?P<parent>.+?)(?: ⑂ .*| \(\d+\))$")
+FORK_NAME = re.compile(r"^(?P<parent>.+?) (?P<own>⑂ .*|\(\d+\))$")
+
+
+def fork_title(name: str, as_child: bool) -> str:
+    m = FORK_NAME.match(name)
+    return truncate(m.group("own") if (m and as_child) else name, pane_width())
 
 
 def cmd_forks(a) -> int:
@@ -1524,11 +1572,11 @@ def cmd_forks(a) -> int:
         return 0
 
     # fork 元を名前で探す: fork の名前は「元の名前 ⑂ …」「元の名前 (2)」
-    tabs = list_tabs(zname)
-    by_title = {}
-    for t in tabs:
-        g, title = parse_tab(t["name"])
-        by_title.setdefault(strip_mark(title) or "", g or default_group())
+    def find_parent(parent_name: str) -> dict | None:
+        for t in list_tabs(zname):
+            if tab_title(t["name"]) in (parent_name, truncate(parent_name, pane_width())):
+                return t
+        return None
     cur_group = None
     if os.environ.get("ZELLIJ") and os.environ.get("ZELLIJ_SESSION_NAME") == zname:
         me = os.environ.get("ZELLIJ_PANE_ID")
@@ -1538,8 +1586,13 @@ def cmd_forks(a) -> int:
     for b in bgs:
         name = b.get("name") or b["id"]
         m = FORK_NAME.match(name)
-        group = a.group or (by_title.get(m.group("parent")) if m else None) or cur_group or default_group()
-        tab_name = make_tab(group, "", truncate(name, pane_width()))
+        parent = find_parent(m.group("parent")) if m else None
+        group = a.group or (parse_tab(parent["name"])[0] if parent else None) or cur_group or default_group()
+        if parent and not a.group:
+            depth = tab_depth(parent["name"]) + 1
+        else:
+            parent, depth = None, 0
+        tab_name = make_tab(group, "", fork_title(name, depth > 0), depth)
         if a.dry_run:
             print(f"  + {tab_name}  (claude attach {b['id']}, {b.get('cwd')})")
             continue
@@ -1547,7 +1600,10 @@ def cmd_forks(a) -> int:
                  "--", "claude", "attach", b["id"], session=zname)
         tid = out.strip().splitlines()[-1] if out.strip() else ""
         if tid.isdigit():
-            move_to_group_end(zname, int(tid), group)
+            if parent:
+                move_under(zname, int(tid), parent["id"])
+            else:
+                move_to_group_end(zname, int(tid), group)
         print(f"  + {tab_name}  (claude attach {b['id']})", flush=True)
     return 0
 

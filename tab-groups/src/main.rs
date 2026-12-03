@@ -72,12 +72,25 @@ register_plugin!(State);
 
 /// グループ名の入力中に、タブ名の先頭に置く印
 const EDIT_MARK: &str = "✎";
+/// 題名の先頭のこの印の数が、ツリーの深さ(直前のタブの子・孫)
+const CHILD_MARK: char = '↳';
+
+/// 題名を (ツリーの深さ, 印を除いた題名) に分ける。
+fn split_tree(title: &str) -> (usize, &str) {
+    let mut rest = title.trim_start();
+    let mut depth = 0;
+    while let Some(r) = rest.strip_prefix(CHILD_MARK) {
+        depth += 1;
+        rest = r.trim_start();
+    }
+    (depth, rest)
+}
 /// タブを別のグループへ移すとき、移し先のグループ名の入力中にタブ名の先頭に置く印
 const MOVE_MARK: &str = "→";
 
 enum RenameKind {
     Move { title: String },
-    Tab { group: String, mark: Option<String> },
+    Tab { prefix: String, mark: Option<String> },
     Group { group: String },
 }
 
@@ -250,6 +263,7 @@ impl State {
     }
 
     fn mark_of(&self, title: &str) -> Option<(&str, u8)> {
+        let title = split_tree(title).1;
         self.marks
             .iter()
             .find(|(m, _)| title.starts_with(m.as_str()))
@@ -424,9 +438,11 @@ impl State {
         }
         let (g, title) = self.split(&t.name);
         let mark = self.mark_of(&title).map(|(m, _)| m.to_string());
-        rename_tab_with_id(t.tab_id as u64, format!("{}{}", g, self.sep));
+        let depth = split_tree(&title).0;
+        let prefix = format!("{}{}{}", g, self.sep, format!("{} ", CHILD_MARK).repeat(depth));
+        rename_tab_with_id(t.tab_id as u64, prefix.clone());
         self.renaming = Some(Renaming {
-            kind: RenameKind::Tab { group: g, mark },
+            kind: RenameKind::Tab { prefix, mark },
             tab_id: t.tab_id,
             originals: vec![(t.tab_id, t.name.clone())],
             entered: false,
@@ -533,8 +549,8 @@ impl State {
                     self.last_in_group.insert(typed, r.tab_id);
                 }
             }
-            RenameKind::Tab { group, mark } => {
-                let prefix = format!("{}{}", group, self.sep);
+            RenameKind::Tab { prefix, mark } => {
+                let prefix = prefix.clone();
                 let typed = now.strip_prefix(&prefix).unwrap_or("").trim().to_string();
                 if typed.is_empty() {
                     restore(&r); // Esc、または何も打たなかった
@@ -955,11 +971,42 @@ impl State {
         // 選択中のタブは、題名に下線を引いて太字にする(行は塗らない)。
         // マウスが乗ったタブは、行全体をホバーの色で塗る。
         let mw = self.marks.iter().map(|(m, _)| m.width()).max().unwrap_or(0);
-        for (pos, title, active) in list.iter().skip(skip).take(room) {
-            let (mark, title) = match self.mark_of(title) {
+        // 題名の先頭の ↳ の数がツリーの深さ。直前のタブより 2 段以上深くはしない
+        let mut depths: Vec<usize> = Vec::new();
+        for (_, title, _) in &list {
+            let d = split_tree(title).0;
+            let prev = depths.last().copied().unwrap_or(0);
+            depths.push(if depths.is_empty() { 0 } else { d.min(prev + 1) });
+        }
+        // i 番目より後に、深さ level の兄弟が(より浅いタブを挟まずに)あるか
+        let has_next = |i: usize, level: usize| -> bool {
+            for &d in &depths[i + 1..] {
+                if d < level {
+                    return false;
+                }
+                if d == level {
+                    return true;
+                }
+            }
+            false
+        };
+        for (i, (pos, title, active)) in list.iter().enumerate().skip(skip).take(room) {
+            let d = depths[i];
+            let mut tree = String::new();
+            for level in 1..=d {
+                tree.push_str(match (level == d, has_next(i, level)) {
+                    (true, true) => "├ ",
+                    (true, false) => "└ ",
+                    (false, true) => "│ ",
+                    (false, false) => "  ",
+                });
+            }
+            let title = split_tree(title).1.to_string();
+            let (mark, title) = match self.mark_of(&title) {
                 Some((m, _)) => (m.to_string(), title[m.len()..].trim_start().to_string()),
                 None => (String::new(), title.clone()),
             };
+            let title = format!("{}{}", tree, title);
             let gutter = if mw > 0 { format!(" {} ", pad(&mark, mw)) } else { " ".to_string() };
             let gw = gutter.width();
             let t = truncate(&title, cols.saturating_sub(gw + 1));
@@ -992,13 +1039,40 @@ impl State {
     fn render_title(&mut self, rows: usize, cols: usize) {
         let Some(info) = self.mode_info.clone() else { return };
         let c = info.style.colors;
-        let title = self.active().map(|t| self.split(&t.name).1).unwrap_or_default();
+        let title = self.breadcrumb();
         let text = pad(&format!(" {}", truncate(&title, cols.saturating_sub(2))), cols);
         let mut out = format!("{}{}{}{}", fg(c.text_unselected.base), BOLD, text, RESET);
         if rows >= 2 && !self.zellij_bottom {
             out.push_str(&format!("\r\n{}{}{}", self.line_style(), "─".repeat(cols), RESET));
         }
         print!("{}", out);
+    }
+
+    /// 今のタブの題名。ツリーの子なら「親 › 子」のように親からの道筋を付ける(状態マークは今のタブだけ)。
+    fn breadcrumb(&self) -> String {
+        let Some(a) = self.active() else { return String::new() };
+        let (g, title) = self.split(&a.name);
+        let (mut depth, own) = split_tree(&title);
+        let mut parts = vec![own.to_string()];
+        let list = self.tabs_in(&g);
+        let Some(i) = list.iter().position(|t| t.tab_id == a.tab_id) else { return own.to_string() };
+        for t in list[..i].iter().rev() {
+            if depth == 0 {
+                break;
+            }
+            let pt = self.split(&t.name).1;
+            let (pd, ptitle) = split_tree(&pt);
+            if pd < depth {
+                let ptitle = match self.mark_of(ptitle) {
+                    Some((m, _)) => ptitle[m.len()..].trim_start(),
+                    None => ptitle,
+                };
+                parts.push(ptitle.to_string());
+                depth = pd;
+            }
+        }
+        parts.reverse();
+        parts.join(" › ")
     }
 
     /// 境目の線の色。zellij が引く境界線(フォーカスの無いペインの側)と同じく、端末の既定の文字色にする

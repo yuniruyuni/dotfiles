@@ -75,6 +75,9 @@ def main() -> int:
         return (g.strip(), t.strip()) if s and g.strip() else (a.default_group, name.strip())
 
     group, title = split(cur["name"])
+    # 別のグループへ移すと親がいなくなるので、ツリーの子の印(↳)は外す
+    while title.startswith("↳"):
+        title = title[1:].lstrip()
     groups: list[str] = []
     for t in tabs:
         g = split(t["name"])[0]
