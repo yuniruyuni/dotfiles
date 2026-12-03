@@ -19,7 +19,7 @@ wk install-hooks [--dry-run]   # ~/.claude/settings.json に状態マーク用�
 wk hook                  # Claude Code の hook から呼ぶ(stdin に hook の JSON)
 ```
 
-必要なもの: Python 3.11 以上、zellij 0.46、Claude Code。設定ファイルは `~/.config/workspace-keeper/config.toml` です(無くても動きます)。
+対応している環境は Linux(WSL を含む)と macOS です。Linux はプロセスの情報を `/proc` から、macOS は `sysctl` と `ps`・`lsof` から読みます。必要なものは Python 3.9 以上(設定ファイルを読むには 3.11 以上)、zellij 0.46、Claude Code です。設定ファイルは `~/.config/workspace-keeper/config.toml` です(無くても動きます)。
 
 ```toml
 default_group = "misc"     # グループ(タブ名の「グループ名:」)の無いタブを入れるグループ
@@ -50,7 +50,7 @@ bind "Ctrl q" { Run "wk" "new" { floating true; close_on_exit true; }; }
 1. 応答中(busy)のセッションが idle になるまで待ちます。`--force` を付けると待ちません。
 2. 次の内容をスナップショットに記録します。
    - `~/.claude/sessions/<pid>.json` の sessionId と cwd
-   - `/proc/<pid>/cmdline` の起動オプション(`--resume`、`--continue`、位置引数のプロンプトなどは落とします)
+   - claude の起動オプション(Linux は `/proc/<pid>/cmdline`、macOS は `sysctl` から読む。`--resume`、`--continue`、位置引数のプロンプトなどは落とします)
    - zellij のタブの位置と名前、ペインのタイトル
    - 画面のダンプ(書きかけの入力を残すため)
    - 同じ zellij セッションの、claude のいないタブ(シェルのタブ)の名前・位置・ディレクトリ
