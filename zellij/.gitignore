@@ -1,2 +1,5 @@
 # zellij auto-regenerates config.kdl and writes the previous version to *.bak
 *.bak
+
+# claude-tabs のビルド結果(各マシンで cc-resurrect/plugin/install.sh が置く)
+plugins/*.wasm
