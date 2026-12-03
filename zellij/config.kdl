@@ -149,8 +149,10 @@ keybinds clear-defaults=true {
         bind "Ctrl Super l" "Ctrl Alt l" { MessagePlugin "file:~/.config/zellij/plugins/tab-groups.wasm" { name "next_group"; mode "nav"; }; }  // 次のグループ
         bind "Ctrl Super n" "Ctrl Alt n" { MessagePlugin "file:~/.config/zellij/plugins/tab-groups.wasm" { name "next"; mode "nav"; }; }  // グループ内の次のタブ(端で回り込む)
         bind "Ctrl Super p" "Ctrl Alt p" { MessagePlugin "file:~/.config/zellij/plugins/tab-groups.wasm" { name "prev"; mode "nav"; }; }  // グループ内の前のタブ(端で回り込む)
-        bind "Ctrl Super o" "Ctrl Alt o" { MessagePlugin "file:~/.config/zellij/plugins/tab-groups.wasm" { name "new_tab"; mode "nav"; }; }  // 今のグループに新しいタブ
-        bind "Ctrl Super i" "Ctrl Alt i" { MessagePlugin "file:~/.config/zellij/plugins/tab-groups.wasm" { name "new_group"; mode "nav"; }; }  // 新しいグループ(仮の名前 new)
+        // 今のグループに新しいタブ / 新しいグループ(仮の名前 new)。タブを作る操作は、キー 1 回で 1 回だけ
+        // 実行される Run で行う(プラグインは複数インスタンスで動くので、プラグインから作ると重複する)
+        bind "Ctrl Super o" "Ctrl Alt o" { Run "tab-groups-new" { floating true; close_on_exit true; }; }
+        bind "Ctrl Super i" "Ctrl Alt i" { Run "tab-groups-new" "--group" { floating true; close_on_exit true; }; }
         bind "Ctrl Super u" "Ctrl Alt u" { MessagePlugin "file:~/.config/zellij/plugins/tab-groups.wasm" { name "rename_tab"; mode "nav"; }; }  // 今のタブの題名を変える
         bind "Ctrl Super y" "Ctrl Alt y" { MessagePlugin "file:~/.config/zellij/plugins/tab-groups.wasm" { name "rename_group"; mode "nav"; }; }  // 今のグループの名前を変える
         // 今のタブを別のグループへ移す(フローティングの fzf でグループを選ぶか、新しい名前を打つ)

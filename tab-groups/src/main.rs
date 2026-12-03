@@ -5,7 +5,8 @@
 //!   タブの代わりにグループを並べる。
 //! - `tabs`:   左の縦長の領域。今のグループのタブだけを上下に並べる。
 //! - `title`:  作業領域の上の 1 行。今のタブの題名を省略せずに出す(サイドバーに収まらない分の補い)。
-//! - `nav`:    `load_plugins` で裏に 1 つだけ常駐させ、キー(MessagePlugin)を受けて移動する。
+//! - `nav`:    `load_plugins` で裏に常駐させ、キー(MessagePlugin)を受けて移動・名前の変更をする。
+//!   (タブの作成は tab-groups-new が行う。プラグインは複数インスタンスで動きうるため。)
 //!   `groups` / `tabs` はタブごとに 1 つずつ置かれるので、キーを受けるのはこれだけにする。
 //!
 //! タブ名の `:` より前がグループ名。`:` が無いタブは `default_group` に入れる。
@@ -53,10 +54,6 @@ struct State {
     hover_region: Option<Region>,
     hover_tab: Option<usize>,
     permitted: bool,
-    /// nav: タブの position ごとの、画面に出ているこのプラグインのインスタンスの ID
-    visible_ids: BTreeMap<usize, u32>,
-    /// nav: 最後に受けたキーの操作と時刻(同じキーが二重に届いたときに 1 回にするため)
-    last_key: Option<(String, std::time::Instant)>,
     /// nav: 名前の変更中の状態
     renaming: Option<Renaming>,
     /// tabs: zellij が右端に境界線の桁を取っているとき true(そのときは自分では縦線を描かない)
@@ -170,16 +167,6 @@ impl ZellijPlugin for State {
                 self.zellij_edge = edge;
                 self.zellij_bottom = bottom;
                 let url = mine.and_then(|p| p.plugin_url.clone());
-                if let (Some(url), Mode::Nav) = (&url, self.mode) {
-                    self.visible_ids.clear();
-                    for (tab, panes) in &manifest.panes {
-                        if let Some(p) = panes.iter().find(|p| {
-                            p.is_plugin && !p.is_suppressed && p.plugin_url.as_deref() == Some(url.as_str())
-                        }) {
-                            self.visible_ids.insert(*tab, p.id);
-                        }
-                    }
-                }
                 if let Some(url) = url {
                     self.nav_id = all
                         .iter()
@@ -206,35 +193,18 @@ impl ZellijPlugin for State {
     }
 
     fn pipe(&mut self, msg: PipeMessage) -> bool {
-        // nav から頼まれて、画面に出ているインスタンスがタブや入力欄を作る(裏の nav では作れない)
-        match (msg.name.as_str(), msg.payload.as_deref()) {
-            ("do_new_tab", Some(p)) => {
-                self.do_new_tab(p);
-                return false;
-            }
-            _ => {}
-        }
+        // zellij はプラグインを(接続中のクライアントなどに応じて)複数のインスタンスで動かし、
+        // プラグイン宛てのメッセージは全インスタンスに配る。ここで受ける操作は、何回実行されても
+        // 同じ結果になるもの(移動・名前の変更)だけにする。タブを作る操作は、キー 1 回で 1 回だけ
+        // 実行される zellij の Run から tab-groups-new が行う。
         if self.mode != Mode::Nav {
             return false;
-        }
-        // `claude attach` などのペインにいると、1 回のキー入力が 0.03 秒ほどの差で二重に届くことがある。
-        // 人が同じキーをこの間隔で 2 回押すことは無いので、0.15 秒以内に届いた同じ操作は 1 回とみなす
-        if msg.source == PipeSource::Keybind {
-            let now = std::time::Instant::now();
-            if let Some((name, at)) = &self.last_key {
-                if *name == msg.name && now.duration_since(*at).as_millis() < 150 {
-                    return false;
-                }
-            }
-            self.last_key = Some((msg.name.clone(), now));
         }
         match msg.name.as_str() {
             "next" => self.step_tab(1),
             "prev" => self.step_tab(-1),
             "next_group" => self.step_group(1),
             "prev_group" => self.step_group(-1),
-            "new_tab" => self.new_tab_in_group(),
-            "new_group" => self.new_group(),
             "rename_tab" => self.rename_tab(msg.payload.as_deref()),
             "rename_group" => self.rename_group(msg.payload.as_deref()),
             "move_tab" => self.move_tab_to_group(),
@@ -360,74 +330,6 @@ impl State {
             .or(list.first());
         if let Some(t) = target {
             self.switch_to(t);
-        }
-    }
-
-    /// 今のペインの cwd(取れなければ None)
-    fn focused_cwd(&self) -> Option<String> {
-        let (_, pane) = get_focused_pane_info().ok()?;
-        get_pane_cwd(pane).ok().map(|p| p.to_string_lossy().into_owned())
-    }
-
-    fn basename(path: &str) -> String {
-        path.trim_end_matches('/').rsplit('/').next().filter(|s| !s.is_empty()).unwrap_or("/").to_string()
-    }
-
-    /// 今のタブに出ているインスタンスに、タブの作成を頼む。
-    /// payload は「名前 \t cwd \t 移す先の position(空なら末尾のまま) \t new_group なら 1」
-    fn request_new_tab(&self, name: &str, cwd: &str, pos: Option<usize>, group: bool) {
-        let Some(active) = self.active().map(|t| t.position) else { return };
-        let Some(id) = self.visible_ids.get(&active) else { return };
-        let payload = format!(
-            "{}\t{}\t{}\t{}",
-            name,
-            cwd,
-            pos.map(|p| p.to_string()).unwrap_or_default(),
-            if group { "1" } else { "" }
-        );
-        pipe_message_to_plugin(
-            MessageToPlugin::new("do_new_tab").with_destination_plugin_id(*id).with_payload(payload),
-        );
-    }
-
-    /// 今のグループに、今のペインの cwd でシェルのタブを作り、グループの末尾に置く。
-    fn new_tab_in_group(&mut self) {
-        let Some(g) = self.active_group() else { return };
-        let cwd = self.focused_cwd().unwrap_or_default();
-        let title = if cwd.is_empty() { "shell".to_string() } else { Self::basename(&cwd) };
-        let last = self.tabs_in(&g).last().map(|t| t.position).unwrap_or(0);
-        self.request_new_tab(&format!("{}{}{}", g, self.sep, title), &cwd, Some(last + 1), false);
-    }
-
-    /// 新しいグループを、空いている仮の名前(new, new2, …)ですぐに作り、末尾に置く。
-    /// 名前は後から rename_group で付ける。
-    fn new_group(&mut self) {
-        let cwd = self.focused_cwd().unwrap_or_default();
-        let title = if cwd.is_empty() { "shell".to_string() } else { Self::basename(&cwd) };
-        let groups = self.groups();
-        let name = (1..)
-            .map(|i| if i == 1 { "new".to_string() } else { format!("new{}", i) })
-            .find(|n| !groups.contains(n))
-            .unwrap();
-        self.request_new_tab(&format!("{}{}{}", name, self.sep, title), &cwd, None, false);
-    }
-
-    /// (画面に出ているインスタンスで)タブを作り、必要なら並べ替える。
-    fn do_new_tab(&mut self, payload: &str) {
-        let f: Vec<&str> = payload.split('\t').collect();
-        let (name, cwd, pos) = (
-            f.first().copied().unwrap_or(""),
-            f.get(1).copied().unwrap_or(""),
-            f.get(2).and_then(|p| p.parse::<usize>().ok()),
-        );
-        let name = if name.is_empty() { None } else { Some(name.to_string()) };
-        let cwd_opt = if cwd.is_empty() { None } else { Some(cwd.to_string()) };
-        let Some(id) = new_tab(name, cwd_opt) else { return };
-        if let Some(pos) = pos {
-            run_action(
-                Action::MoveTabToPosition { id: id as u64, position: pos as u64 },
-                BTreeMap::new(),
-            );
         }
     }
 
