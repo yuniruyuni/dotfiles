@@ -1,0 +1,40 @@
+// tab-groups のレイアウト(zellij の default_layout に指定する)
+//
+//   ┌ サイドバー(mode "tabs")─┬ 題名(mode "title")──────────┐
+//   │ 今のグループのタブ      ├──────────────────────────────┤
+//   │                          │ 作業領域(children)          │
+//   └──────────────────────────┴──────────────────────────────┘
+//    グループのバー(mode "groups"、画面下)
+//
+// - children をプラグインのペインと同じ分割に直接置くと、zellij 0.46 では new-tab が効かなくなる。
+//   そのため children は pane { } で包む。
+// - junction はサイドバーの縦線と横線のつなぎ目の位置(サイドバーの幅 - 1、題名の下の線の行)。
+layout {
+    default_tab_template {
+        pane split_direction="vertical" {
+            pane size=31 borderless=true {
+                plugin location="file:~/.config/zellij/plugins/tab-groups.wasm" {
+                    mode "tabs"
+                    junction "1"
+                }
+            }
+            pane {
+                pane size=2 borderless=true {
+                    plugin location="file:~/.config/zellij/plugins/tab-groups.wasm" {
+                        mode "title"
+                    }
+                }
+                pane {
+                    children
+                }
+            }
+        }
+        pane size=2 borderless=true {
+            plugin location="file:~/.config/zellij/plugins/tab-groups.wasm" {
+                mode "groups"
+                junction "30"
+                position "bottom"
+            }
+        }
+    }
+}

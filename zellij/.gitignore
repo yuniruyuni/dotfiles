@@ -1,8 +1,5 @@
 # zellij auto-regenerates config.kdl and writes the previous version to *.bak
 *.bak
 
-# claude-tabs のビルド結果(各マシンで cc-resurrect/plugin/install.sh が置く)
+# tab-groups プラグインのビルド結果(各マシンで tab-groups/install.sh が置く)
 plugins/*.wasm
-
-# tab-groups/install.sh が置くレイアウト(元は tab-groups/tab-groups.kdl)
-layouts/tab-groups.kdl
