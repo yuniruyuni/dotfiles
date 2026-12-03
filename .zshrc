@@ -41,10 +41,52 @@ export BAT_THEME="OneHalfLight"
 
 # ------------------------- mcat
 export MCAT_THEME="makurai-light"
+# mcat は環境変数(TERM/TERM_PROGRAM)で画像プロトコルを判定するため、
+# TERM=xterm-256color になる zellij 内では ASCII 描画に落ちる。
+# zellij 自体は kitty graphics に対応しているので明示的に指定する。
+[[ -n "$ZELLIJ" ]] && alias mcat='mcat --kitty'
 
 # ------------------------- fzf
 export FZF_DEFAULT_OPTS='--height 40% --reverse --border'
 export FZF_DEFAULT_COMMAND='fd --type f --hidden --follow --exclude .git'
+
+# 画像ブラウザ: fzf で選びながら mcat でプレビューする。
+# 使い方: imgf [dir]
+#   Enter  フォルダなら中に入る(../ で親へ)。画像なら通常表示して終了。
+#   Esc    終了。
+# - 指定ディレクトリ直下のフォルダと画像だけを並べる(再帰しない)。
+# - プレビューは fzf の非対話シェルで動くので alias が効かない。--kitty を明示する。
+# - mcat は --no-center を付けても端末全体の幅で中央寄せするため、先頭の ESC[<n>C を sed で落とす。
+# - FZF_DEFAULT_OPTS の --height 40% だと代替スクリーンを使わず、終了後に画像が残る。
+#   --no-height で全画面にし、終了前に代替スクリーン上の画像を消しておく。
+# - プレビュー枠は右 30%。パスを読みやすくし、画像の転送量も抑えるため狭めにしている。
+# - --style full で入力・パス・一覧を左列、プレビューを右列に枠で分ける。
+#   スクロールバーは枠線(細線)と見分けがつくよう太線にしている。
+# - $(...) の中は対話シェルでは実行時にパースされ、# がコメントにならないので中に書かないこと。
+imgf() {
+  local dir=${1:-.} sel
+  local clear='execute-silent(printf "\033_Ga=d,d=A\033\\\\" >/dev/tty)'
+  dir=${dir:A}
+  [[ -d $dir ]] || { print -u2 "imgf: not a directory: $dir"; return 1 }
+  while true; do
+    sel=$(
+      builtin cd -q -- "$dir" && {
+        [[ $dir != / ]] && print -r -- ../
+        fd --max-depth 1 --type d --follow --no-ignore . | sort -V
+        fd --max-depth 1 --type f --follow --no-ignore -e png -e jpg -e jpeg -e gif -e webp -e bmp -e svg . | sort -V
+      } | fzf --no-height --no-sort --style full --no-border --scrollbar '┃' --header "$dir" --preview-window 'right,30%' \
+            --bind "esc:$clear+abort" --bind "ctrl-c:$clear+abort" --bind "enter:$clear+accept" \
+            --preview 'if [ -d {} ]; then ls -1 --color=always {}; else mcat --kitty --silent --img-width "${FZF_PREVIEW_COLUMNS}c" --img-height "$((FZF_PREVIEW_LINES - 1))c" {} | sed "1s/^\x1b\[[0-9]*C//"; fi'
+    ) || return 0
+    if [[ $sel == */ ]]; then
+      dir=$dir/${sel%/}
+      dir=${dir:A}
+    else
+      command mcat --kitty "$dir/$sel"
+      return
+    fi
+  done
+}
 
 # ----------- path (OS-specific)
 case ${OSTYPE} in
