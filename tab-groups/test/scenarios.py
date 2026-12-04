@@ -46,6 +46,11 @@ def setup() -> None:
     with open("/usr/local/bin/claude", "w") as f:
         f.write("#!/bin/sh\nwhile :; do sleep 1; done\n")
     os.chmod("/usr/local/bin/claude", 0o755)
+    # config.kdl の Run が PATH から呼ぶスクリプト(dotfiles では bin/ から呼ぶ)
+    for cmd in ("tab-groups-move", "tab-groups-rename"):
+        dst = f"/usr/local/bin/{cmd}"
+        if not os.path.exists(dst):
+            os.symlink(f"/dotfiles/tab-groups/{cmd}", dst)
 
 
 def layout(tabs: list[tuple[str, str]], focus: int = 0) -> str:
@@ -478,29 +483,84 @@ def nav_mirror_session():
         open(conf, "w").write(orig)
 
 
+def floating_panes(session: str) -> list[dict]:
+    panes = json.loads(zj(session, "action", "list-panes", "--json", "-a"))
+    return [p for p in panes if p.get("is_floating") and not p.get("is_plugin")]
+
+
 @scenario
 def rename_two_clients():
-    """U / Y は押したクライアントだけが名前の入力に入り、打った名前が付く。"""
+    """U / Y は押したクライアントのタブに、今の名前が入った入力欄を開く。日本語も打てて、終わると閉じる。"""
     s = "t-rename"
     a, b, ca, cb = two_clients(s)
     try:
         b.cmd("l")
         expect_focus(s, cb, "rpg:c", "B が rpg へ")
         b.cmd("u")
-        time.sleep(0.5)
-        b.send(b"xyz")
-        time.sleep(0.3)
-        a.send(b"q")  # A は名前の入力に入っていないので、A の打った文字はタブ名に入らない
+        wait("B の U で入力欄が開く", lambda: len(floating_panes(s)) == 1)
+        time.sleep(0.8)
+        b.send("2題".encode())  # 今の題名「c」の後ろに足す
         time.sleep(0.3)
         b.send(b"\r")
-        expect_names(s, ["dev:a", "dev:b", "rpg:xyz", "rpg:d"], "B の U → rpg:c の題名が xyz")
+        expect_names(s, ["dev:a", "dev:b", "rpg:c2題", "rpg:d"], "B の U → rpg:c の題名が c2題")
+        wait("入力欄が閉じる", lambda: not floating_panes(s))
         a.cmd("y")
-        time.sleep(0.5)
-        a.send(b"work\r")
-        expect_names(s, ["work:a", "work:b", "rpg:xyz", "rpg:d"], "A の Y → dev が work に")
+        wait("A の Y で入力欄が開く", lambda: len(floating_panes(s)) == 1)
+        time.sleep(0.8)
+        a.send(b"\x15")  # Ctrl+U で今の名前を消す
+        a.send("仕事\r".encode())
+        expect_names(s, ["仕事:a", "仕事:b", "rpg:c2題", "rpg:d"], "A の Y → dev が 仕事 に")
+        wait("入力欄が閉じる", lambda: not floating_panes(s))
+        b.cmd("u")
+        wait("Esc 用の入力欄が開く", lambda: len(floating_panes(s)) == 1)
+        time.sleep(0.8)
+        b.send(b"zzz\x1b")
+        wait("Esc で閉じる", lambda: not floating_panes(s))
+        expect_names(s, ["仕事:a", "仕事:b", "rpg:c2題", "rpg:d"], "Esc では変わらない")
     finally:
         b.close()
         a.close()
+        kill(s)
+
+
+@scenario
+def rename_keeps_marks():
+    """題名の変更では、ツリーの印(↳)と状態マーク(✅ など)を残し、本文だけを編集する。"""
+    s = "t-rename-mark"
+    c = start(s, [("dev:a", WORK), ("dev:↳ ✅ foo", WORK)], focus=1)
+    try:
+        c.cmd("u")
+        wait("入力欄が開く", lambda: len(floating_panes(s)) == 1)
+        time.sleep(0.8)
+        c.send(b"\x15bar\r")
+        expect_names(s, ["dev:a", "dev:↳ ✅ bar"], "印を残して題名だけ bar に")
+    finally:
+        c.close()
+        kill(s)
+
+
+@scenario
+def rename_double_click():
+    """サイドバーのタブをダブルクリックすると、そのタブの題名の入力欄が開く。"""
+    s = "t-rename-click"
+    c = start(s, [("dev:a", WORK), ("dev:b", WORK)], focus=0)
+    try:
+        time.sleep(1.0)
+        # サイドバー(左端)の行を上から順にダブルクリックして、入力欄が開く行を探す(SGR のマウス入力)
+        for row in range(1, 12):
+            for _ in range(2):
+                c.send(f"\x1b[<0;5;{row}M\x1b[<0;5;{row}m".encode())
+                time.sleep(0.05)
+            time.sleep(0.6)
+            if floating_panes(s):
+                break
+        wait("ダブルクリックで入力欄が開く", lambda: len(floating_panes(s)) == 1)
+        time.sleep(0.8)
+        c.send(b"\x15clicked\r")
+        wait("どちらかのタブが dev:clicked に", lambda: "dev:clicked" in names(s))
+        wait("入力欄が閉じる", lambda: not floating_panes(s))
+    finally:
+        c.close()
         kill(s)
 
 

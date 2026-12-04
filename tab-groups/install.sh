@@ -4,7 +4,7 @@
 #   - ~/.config/zellij/layouts/tab-groups.kdl
 #   - permissions.kdl に権限を追記(細いサイドバーでは許可の確認画面が使えないため)
 #     Linux: ~/.cache/zellij/permissions.kdl / macOS: ~/Library/Caches/org.Zellij-Contributors.Zellij/permissions.kdl
-# グループの移動(tab-groups-move)は dotfiles の bin/tab-groups-move から使う。zellij の config.kdl の設定は README を参照。
+# グループの移動(tab-groups-move)と名前の変更(tab-groups-rename)は dotfiles の bin/ から使う。zellij の config.kdl の設定は README を参照。
 set -euo pipefail
 here="$(cd "$(dirname "$0")" && pwd)"
 conf="${ZELLIJ_CONFIG_DIR:-$HOME/.config/zellij}"

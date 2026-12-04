@@ -34,11 +34,11 @@ zellij のタブを、タブ名の「グループ名:題名」でグループに
   | `Ctrl+Cmd+P` / `N` | グループ内の前・次のタブへ(端では反対の端へ回り込む) |
   | `Ctrl+Cmd+O` | 今のグループの末尾に、シェルのタブを作る |
   | `Ctrl+Cmd+I` | 新しいグループを作る(仮の名前 `new`) |
-  | `Ctrl+Cmd+U` | 今のタブの題名を変える(打って Enter、Esc でやめる) |
-  | `Ctrl+Cmd+Y` | 今のグループの名前を変える(グループの全タブに反映) |
+  | `Ctrl+Cmd+U` | 今のタブの題名を変える(今の題名が入った入力欄で編集して Enter、Esc でやめる) |
+  | `Ctrl+Cmd+Y` | 今のグループの名前を変える(同じく入力欄で編集。グループの全タブに反映) |
   | `Ctrl+Cmd+M` | 今のタブを別のグループへ移す。フローティングの fzf で今あるグループから選ぶ(Enter)か、新しい名前を打つ(Alt+Enter) |
 
-  マウスでは、クリックで切り替え、ホイールで前後に移動、ダブルクリック(サイドバーは今のタブ、バーはグループ)で名前を変えられます。
+  マウスでは、クリックで切り替え、ホイールで前後に移動、ダブルクリック(サイドバーはそのタブ、バーはそのグループ)で同じ入力欄を開いて名前を変えられます。
 - Cmd を含むキーは、端末が kitty キーボードプロトコルで送るときだけ届きます(Ghostty は対応)。Windows Terminal は `Ctrl+Alt+H`・`Ctrl+Alt+I`・`Ctrl+Alt+M` を `Alt+Backspace`・`Alt+Tab`・`Alt+Enter` と区別できない形で送るので、設定の `sendInput` で kitty 方式の文字列(例: `\u001b[104;7u`)を送るようにしています。
 - グループは、タブ名の `:` の前に保存されている名前だけで決まります(ディレクトリなどから自動で決めることはしません)。
   - 新しいタブ(`Ctrl+Cmd+O`)は、今のタブと同じグループに入ります。
@@ -58,7 +58,8 @@ zellij のタブを、タブ名の「グループ名:題名」でグループに
 - `~/.config/zellij/layouts/tab-groups.kdl`(サイドバー・題名・バーを並べたレイアウト)
 - `~/.cache/zellij/permissions.kdl` への権限の追記(細いサイドバーには許可の確認画面が収まらないため)
 
-移動先の選択(`Ctrl+Cmd+M`)は、同じフォルダの `tab-groups-move`(Python と fzf を使う)です。dotfiles では `bin/tab-groups-move` から呼んでいます。
+移動先の選択(`Ctrl+Cmd+M`)は同じフォルダの `tab-groups-move`、名前の変更(`Ctrl+Cmd+U` / `Y`、ダブルクリック)は `tab-groups-rename` です(どちらも Python と fzf を使う。fzf が無ければ普通の入力欄)。PATH から呼ぶので、dotfiles では `bin/` に置いています。
+- 題名の変更では、ツリーの印(`↳`)と状態マーク(⏳ など)はそのまま残し、その後ろの本文だけを編集します。
 
 ## zellij の設定
 
@@ -75,13 +76,15 @@ load_plugins {
     }
 }
 
-// h/l/n/p/u/y は、nav が起動時に自分宛て(押したクライアントにだけ届く)へ差し替える。
+// h/l/n/p は、nav が起動時に自分宛て(押したクライアントにだけ届く)へ差し替える。
 // o / i と command_tab のキーは nav が起動時に足すので、ここには書かない
 keybinds {
     shared_except "locked" {
         bind "Ctrl Super n" "Ctrl Alt n" { MessagePlugin "file:~/.config/zellij/plugins/tab-groups.wasm" { name "next"; mode "nav"; }; }
-        // ほかに prev / next_group / prev_group / rename_tab / rename_group
+        // ほかに prev / next_group / prev_group
         bind "Ctrl Super m" "Ctrl Alt m" { Run "tab-groups-move" { floating true; close_on_exit true; width "60%"; height "40%"; x "20%"; y "20%"; }; }
+        bind "Ctrl Super u" "Ctrl Alt u" { Run "tab-groups-rename" { floating true; close_on_exit true; width "60%"; height "40%"; x "20%"; y "20%"; }; }
+        bind "Ctrl Super y" "Ctrl Alt y" { Run "tab-groups-rename" "--group" { floating true; close_on_exit true; width "60%"; height "40%"; x "20%"; y "20%"; }; }
     }
 }
 ```
@@ -91,7 +94,7 @@ zellij 0.46.1 で分かった制約と対処です。
 - zellij はプラグインを接続中のクライアントごとのインスタンスで動かし、`MessagePlugin`(URL 宛て)は全インスタンスに届きます(送り主も分かりません)。プラグインでタブを作るとインスタンスの数だけできてしまうので、nav は起動時に `reconfigure` でキーを `MessagePluginId <自分の ID>` に差し替えます。これは押したクライアントのインスタンスにだけ届きます(`rebind_keys` は、プラグインから送ると `KeybindPipe` の中身が落ちるので使えません)。
 - 権限は `ReadApplicationState`・`ChangeApplicationState`・`MessageAndLaunchOtherPlugins`・`RunActionsAsUser`・`Reconfigure`・`RunCommands`(command_tab 用)です。permissions.kdl に足りない権限があると、全部が許可待ちのまま止まります。install.sh が書き直します。
 
-- プラグインへのキー入力では日本語が壊れます(文字コードの下位 1 バイトしか届かない)。名前の入力には zellij 自身のタブ名の入力(RenameTab モード)を使っています。
+- プラグインへのキー入力では日本語が壊れます(文字コードの下位 1 バイトしか届かない)。名前の入力は、フローティングのペインで動かす `tab-groups-rename`(端末の入力欄)で受けます。
 - `children` をプラグインのペインと同じ分割に直接置くと、新しいタブを作れなくなります。`children` は `pane { }` で包みます。
 
 

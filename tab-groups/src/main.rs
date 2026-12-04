@@ -63,8 +63,6 @@ struct State {
     command_keys: Vec<(String, String)>,
     /// nav: シェルのペインをコマンドのペインに置き換える予定の新しいタブ (tab_id, コマンド, cwd, 作る前からあったペイン)
     pending_commands: Vec<(usize, String, Option<String>, std::collections::BTreeSet<u32>)>,
-    /// nav: 名前の変更中の状態
-    renaming: Option<Renaming>,
     /// tabs: zellij が右端に境界線の桁を取っているとき true(そのときは自分では縦線を描かない)
     zellij_edge: bool,
     /// title: zellij が下端に境界線の行を取っているとき true(そのときは自分では横線を描かない)
@@ -96,8 +94,6 @@ const NAV_KEYS: &[(char, &str)] = &[
     ('l', "next_group"),
     ('n', "next"),
     ('p', "prev"),
-    ('u', "rename_tab"),
-    ('y', "rename_group"),
     ('o', "new_tab"),
     ('i', "new_group"),
 ];
@@ -108,8 +104,6 @@ enum NewTabKind {
     NewGroup,
 }
 
-/// グループ名の入力中に、タブ名の先頭に置く印
-const EDIT_MARK: &str = "✎";
 /// 題名の先頭のこの印の数が、ツリーの深さ(直前のタブの子・孫)
 const CHILD_MARK: char = '↳';
 
@@ -122,24 +116,6 @@ fn split_tree(title: &str) -> (usize, &str) {
         rest = r.trim_start();
     }
     (depth, rest)
-}
-/// タブを別のグループへ移すとき、移し先のグループ名の入力中にタブ名の先頭に置く印
-const MOVE_MARK: &str = "→";
-
-enum RenameKind {
-    Move { title: String },
-    Tab { prefix: String, mark: Option<String> },
-    Group { group: String },
-}
-
-struct Renaming {
-    kind: RenameKind,
-    /// 入力を受けているタブ
-    tab_id: usize,
-    /// やめたときに戻す名前
-    originals: Vec<(usize, String)>,
-    /// RenameTab モードに入ったのを見届けたら true(入る前のモード変更で終わらせないため)
-    entered: bool,
 }
 
 impl ZellijPlugin for State {
@@ -242,9 +218,6 @@ impl ZellijPlugin for State {
             }
             Event::ModeUpdate(info) => {
                 self.mode_info = Some(info);
-                if self.mode == Mode::Nav {
-                    self.on_mode_change();
-                }
                 self.mode != Mode::Nav
             }
             Event::Mouse(m) => self.mouse(m),
@@ -263,9 +236,6 @@ impl ZellijPlugin for State {
             "prev" => self.step_tab(-1),
             "next_group" => self.step_group(1),
             "prev_group" => self.step_group(-1),
-            "rename_tab" => self.rename_tab(msg.payload.as_deref()),
-            "rename_group" => self.rename_group(msg.payload.as_deref()),
-            "move_tab" => self.move_tab_to_group(),
             "new_tab" => self.create_tab(NewTabKind::InGroup, None),
             "new_group" => self.create_tab(NewTabKind::NewGroup, None),
             "new_command_tab" => self.create_tab(NewTabKind::InGroup, msg.payload),
@@ -297,9 +267,6 @@ impl ZellijPlugin for State {
 impl State {
     /// タブ名を (グループ名, 題名) に分ける。
     fn split(&self, name: &str) -> (String, String) {
-        if name.starts_with(EDIT_MARK) || name.starts_with(MOVE_MARK) {
-            return (name.to_string(), String::new());
-        }
         match name.split_once(self.sep) {
             Some((g, t)) if !g.trim().is_empty() => (g.trim().to_string(), t.trim().to_string()),
             _ => (self.default_group.clone(), name.trim().to_string()),
@@ -524,167 +491,41 @@ impl State {
     // ------------------------------------------------ 名前の変更
     //
     // zellij 0.46.1 はプラグインへのキー入力で日本語の文字を壊す(文字コードの下位 1 バイトしか届かない)。
-    // そのため入力は zellij 自身のタブ名の入力(RenameTab モード。日本語も通る)で受ける。
-    // 入力はタブ名の末尾に足されるので、入る前にタブ名を「入力欄」の形にしておき、
-    // モードが戻ったところで、入力された部分を取り出して正しい名前に組み立て直す。
+    // そのため名前の入力は、フローティングのペインで動かす tab-groups-rename(端末の入力欄)で受ける。
+    // キー(Ctrl+Cmd+U / Y)は config.kdl の Run から、ダブルクリックはここから開く。
 
-    /// 今のタブ(payload に tab_id があればそのタブ)の題名を変える。
-    /// タブ名を「グループ名:」にしてから入力に入るので、打った文字がそのまま題名になる。
-    fn rename_tab(&mut self, target: Option<&str>) {
-        let tab = match target.and_then(|t| t.parse::<usize>().ok()) {
-            Some(id) => self.tabs.iter().find(|t| t.tab_id == id),
-            None => self.active(),
-        };
-        let Some(t) = tab.cloned() else { return };
-        if !t.active {
-            self.switch_to(&t);
-        }
-        let (g, title) = self.split(&t.name);
-        let mark = self.mark_of(&title).map(|(m, _)| m.to_string());
-        let depth = split_tree(&title).0;
-        let prefix = format!("{}{}{}", g, self.sep, format!("{} ", CHILD_MARK).repeat(depth));
-        rename_tab_with_id(t.tab_id as u64, prefix.clone());
-        self.renaming = Some(Renaming {
-            kind: RenameKind::Tab { prefix, mark },
-            tab_id: t.tab_id,
-            originals: vec![(t.tab_id, t.name.clone())],
-            entered: false,
-        });
-        switch_to_input_mode(&InputMode::RenameTab);
-    }
-
-    /// 今のグループ(payload にグループ名があればそのグループ)の名前を変える。
-    /// 今のタブの名前を「✎」にしてから入力に入る。打っている間は「✎打った名前」が
-    /// 仮のグループとして見え、確定するとグループの全タブの名前を付け替える。
-    fn rename_group(&mut self, target: Option<&str>) {
-        let g = match target {
-            Some(g) => g.to_string(),
-            None => match self.active_group() {
-                Some(g) => g,
-                None => return,
-            },
-        };
-        let list: Vec<TabInfo> = self.tabs_in(&g).into_iter().cloned().collect();
-        let Some(t) = list.iter().find(|t| t.active).or(list.first()).cloned() else { return };
-        if !t.active {
-            self.switch_to(&t);
-        }
-        rename_tab_with_id(t.tab_id as u64, EDIT_MARK.to_string());
-        self.renaming = Some(Renaming {
-            kind: RenameKind::Group { group: g },
-            tab_id: t.tab_id,
-            originals: list.iter().map(|t| (t.tab_id, t.name.clone())).collect(),
-            entered: false,
-        });
-        switch_to_input_mode(&InputMode::RenameTab);
-    }
-
-    /// 今のタブを別のグループへ移す。移し先のグループ名を入力する(今あるグループでも、新しい名前でもよい)。
-    /// 打っている間は「→打った名前」が仮のグループとして見える。
-    fn move_tab_to_group(&mut self) {
-        let Some(t) = self.active().cloned() else { return };
-        let title = self.split(&t.name).1;
-        rename_tab_with_id(t.tab_id as u64, MOVE_MARK.to_string());
-        self.renaming = Some(Renaming {
-            kind: RenameKind::Move { title },
-            tab_id: t.tab_id,
-            originals: vec![(t.tab_id, t.name.clone())],
-            entered: false,
-        });
-        switch_to_input_mode(&InputMode::RenameTab);
-    }
-
-    /// tab_id のタブを、グループ g の最後のタブの次へ動かす(g にほかのタブが無ければ末尾へ)。
-    fn move_to_group_end(&self, tab_id: usize, g: &str) {
-        let Some(cur) = self.tabs.iter().find(|t| t.tab_id == tab_id).map(|t| t.position) else { return };
-        let last = self
-            .tabs
-            .iter()
-            .filter(|t| t.tab_id != tab_id && self.split(&t.name).0 == g)
-            .map(|t| t.position)
-            .max();
-        let target = match last {
-            Some(l) if l < cur => l + 1,
-            Some(l) => l,
-            None => self.tabs.len().saturating_sub(1),
-        };
-        if target != cur {
-            run_action(
-                Action::MoveTabToPosition { id: tab_id as u64, position: target as u64 },
-                BTreeMap::new(),
-            );
-        }
-    }
-
-    /// モードが変わるたびに呼ぶ。名前の入力が終わっていたら、名前を組み立て直す。
-    fn on_mode_change(&mut self) {
-        let typing = self.mode_info.as_ref().map(|i| i.mode == InputMode::RenameTab).unwrap_or(false);
-        let Some(r) = self.renaming.as_mut() else { return };
-        if typing {
-            r.entered = true;
-            return;
-        }
-        if !r.entered {
-            return;
-        }
-        let r = self.renaming.take().unwrap();
-        // 入力の結果は、キャッシュではなく zellij から直接読む(TabUpdate より先にここへ来ることがある)
-        let now = get_tab_info(r.tab_id).map(|t| t.name).unwrap_or_default();
-        let restore = |r: &Renaming| {
-            for (id, name) in &r.originals {
-                rename_tab_with_id(*id as u64, name.clone());
-            }
-        };
-        match &r.kind {
-            RenameKind::Move { title } => {
-                let typed: String = now
-                    .strip_prefix(MOVE_MARK)
-                    .unwrap_or("")
-                    .trim()
-                    .chars()
-                    .filter(|c| *c != self.sep)
-                    .collect();
-                if typed.is_empty() {
-                    restore(&r);
-                } else {
-                    rename_tab_with_id(r.tab_id as u64, format!("{}{}{}", typed, self.sep, title));
-                    self.move_to_group_end(r.tab_id, &typed);
-                    self.last_in_group.insert(typed, r.tab_id);
-                }
-            }
-            RenameKind::Tab { prefix, mark } => {
-                let prefix = prefix.clone();
-                let typed = now.strip_prefix(&prefix).unwrap_or("").trim().to_string();
-                if typed.is_empty() {
-                    restore(&r); // Esc、または何も打たなかった
-                } else {
-                    let mark = mark.as_ref().map(|m| format!("{} ", m)).unwrap_or_default();
-                    rename_tab_with_id(r.tab_id as u64, format!("{}{}{}", prefix, mark, typed));
-                }
-            }
-            RenameKind::Group { group } => {
-                let typed: String = now
-                    .strip_prefix(EDIT_MARK)
-                    .unwrap_or("")
-                    .trim()
-                    .chars()
-                    .filter(|c| *c != self.sep)
-                    .collect();
-                if typed.is_empty() {
-                    restore(&r);
-                } else {
-                    for (id, name) in &r.originals {
-                        let title = self.split(name).1;
-                        rename_tab_with_id(*id as u64, format!("{}{}{}", typed, self.sep, title));
-                    }
-                    if let Some(last) = self.last_in_group.remove(group) {
-                        self.last_in_group.insert(typed, last);
-                    }
-                }
+    /// tab_id のタブの題名(group なら、そのタブのグループの名前)を変える入力欄を、今のタブに浮かべて開く。
+    fn open_rename(&self, tab_id: usize, group: bool) {
+        if let Some(t) = self.tabs.iter().find(|t| t.tab_id == tab_id) {
+            if !t.active {
+                self.switch_to(t);
             }
         }
-        // Esc で抜けると zellij はタブのモードに入るので、通常に戻す
-        switch_to_input_mode(&InputMode::Normal);
+        let marks: Vec<&str> = self.marks.iter().map(|(m, _)| m.as_str()).collect();
+        let mut args = vec![
+            "--tab-id".to_string(),
+            tab_id.to_string(),
+            "--separator".to_string(),
+            self.sep.to_string(),
+            "--default-group".to_string(),
+            self.default_group.clone(),
+            "--marks".to_string(),
+            marks.join(","),
+            "--close".to_string(),
+        ];
+        if group {
+            args.push("--group".to_string());
+        }
+        let run = CommandToRun { path: "tab-groups-rename".into(), args, ..Default::default() };
+        let at = FloatingPaneCoordinates::new(
+            Some("20%".into()),
+            Some("20%".into()),
+            Some("60%".into()),
+            Some("40%".into()),
+            None,
+            None,
+        );
+        open_command_pane_floating(run, at, BTreeMap::new());
     }
 
     /// 最後に見ていたタブは裏の nav が覚えているので、グループ間の移動はそちらに頼む。
@@ -751,7 +592,12 @@ impl State {
             }
             Mouse::DoubleClick(line, col) if line == self.bar_line() => {
                 if let Some(Region::Group(g)) = at(col) {
-                    self.ask_nav("rename_group", Some(&g));
+                    // グループの中で今見ているタブ(無ければ最初のタブ)を開いて、その上で入力する
+                    let list = self.tabs_in(&g);
+                    let t = list.iter().find(|t| t.active).or(list.first()).map(|t| t.tab_id);
+                    if let Some(id) = t {
+                        self.open_rename(id, true);
+                    }
                 }
                 false
             }
@@ -787,7 +633,7 @@ impl State {
             Mouse::DoubleClick(line, _) => {
                 if let Some(pos) = at(line) {
                     if let Some(t) = self.tabs.iter().find(|t| t.position == pos) {
-                        self.ask_nav("rename_tab", Some(&t.tab_id.to_string()));
+                        self.open_rename(t.tab_id, false);
                     }
                 }
                 false

@@ -1,0 +1,3 @@
+#!/bin/bash
+# tab-groups: 今のタブの題名 / グループの名前を変える。本体は ../tab-groups/tab-groups-rename
+exec "$(dirname "$(readlink -f "$0")")/../tab-groups/tab-groups-rename" "$@"
