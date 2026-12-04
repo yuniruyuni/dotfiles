@@ -414,6 +414,17 @@ impl State {
     fn adopt_new_tabs(&mut self) {
         // 誰かが見ている新しいタブ(NewTab はそれを押したクライアントを新しいタブへ移す)を整える。
         // どのインスタンスも同じ情報から同じ結果を出すので、複数のインスタンスが行っても結果は 1 つになる
+
+        // 整え済みの印は、名前の付け替えが反映されるまでの二重処理よけ。zellij は閉じたタブの ID を
+        // 次の新しいタブに使い回すので、付け替えが済んだタブや、もう無いタブの ID は忘れる
+        let still_new: std::collections::BTreeSet<usize> = self
+            .tabs
+            .iter()
+            .filter(|t| new_tab_kind(&t.name).is_some())
+            .map(|t| t.tab_id)
+            .collect();
+        self.adopted.retain(|id| still_new.contains(id));
+
         let pending: Vec<(usize, usize, NewTabKind, Option<ClientId>)> = self
             .tabs
             .iter()
