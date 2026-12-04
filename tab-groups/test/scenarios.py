@@ -39,7 +39,7 @@ def setup() -> None:
     os.makedirs(f"{HOME}/.cache/zellij", exist_ok=True)
     with open(f"{HOME}/.cache/zellij/permissions.kdl", "w") as f:
         f.write(f'"{CONF}/plugins/tab-groups.wasm" {{\n    ReadApplicationState\n    ChangeApplicationState\n'
-                "    MessageAndLaunchOtherPlugins\n    RunActionsAsUser\n}\n")
+                "    MessageAndLaunchOtherPlugins\n    RunActionsAsUser\n    Reconfigure\n}\n")
     for d in ("alpha", "beta", "gamma"):
         os.makedirs(f"{WORK}/{d}", exist_ok=True)
     # Ctrl q の wk-claude レイアウトが起動する claude の代わり
@@ -393,6 +393,93 @@ def navigation():
             expect_focus(s, cid, want, f"{k.upper()} → {want}")
     finally:
         c.close()
+        kill(s)
+
+
+def two_clients(s: str):
+    a = start(s, [("dev:a", WORK), ("dev:b", WORK), ("rpg:c", WORK), ("rpg:d", WORK)], focus=0)
+    b = Client(["attach", s])
+    wait("2 つ目のクライアント", lambda: len(client_ids(s)) == 2, timeout=10)
+    return a, b, *client_ids(s)
+
+
+@scenario
+def nav_two_clients():
+    """既定(mirror_session false)では、H/L/N/P は押したクライアントだけを動かす。"""
+    s = "t-nav2"
+    a, b, ca, cb = two_clients(s)
+    try:
+        b.cmd("l")
+        expect_focus(s, cb, "rpg:c", "B の L → B は rpg")
+        expect_focus(s, ca, "dev:a", "A は dev:a のまま")
+        a.cmd("n")
+        expect_focus(s, ca, "dev:b", "A の N → A は dev:b")
+        expect_focus(s, cb, "rpg:c", "B は rpg:c のまま")
+        b.cmd("p")
+        expect_focus(s, cb, "rpg:d", "B の P → B は rpg:d(回り込み)")
+        expect_focus(s, ca, "dev:b", "A は dev:b のまま")
+        a.cmd("l")
+        expect_focus(s, ca, "rpg:c", "A の L → A は rpg:c(A がその前に rpg で見ていたタブは無い)")
+        b.cmd("h")
+        expect_focus(s, cb, "dev:a", "B の H → B は dev:a(B が最後に見ていた dev のタブ)")
+        expect_focus(s, ca, "rpg:c", "A は rpg:c のまま")
+    finally:
+        b.close()
+        a.close()
+        kill(s)
+
+
+@scenario
+def nav_mirror_session():
+    """mirror_session true では、zellij と同じく全員が一緒に動く。"""
+    s = "t-mirror"
+    conf = f"{CONF}/config.kdl"
+    orig = open(conf).read()
+    with open(conf, "a") as f:
+        f.write("\nmirror_session true\n")
+    try:
+        a, b, ca, cb = two_clients(s)
+        try:
+            b.cmd("l")
+            expect_focus(s, cb, "rpg:c", "B の L → B は rpg")
+            expect_focus(s, ca, "rpg:c", "A も rpg")
+            a.cmd("n")
+            expect_focus(s, ca, "rpg:d", "A の N → A は rpg:d")
+            expect_focus(s, cb, "rpg:d", "B も rpg:d")
+            b.cmd("o")
+            expect_names(s, ["dev:a", "dev:b", "rpg:c", "rpg:d", "rpg:work"], "B の O → 1 つだけ")
+            expect_focus(s, ca, "rpg:work", "A も新しいタブ")
+        finally:
+            b.close()
+            a.close()
+            kill(s)
+    finally:
+        open(conf, "w").write(orig)
+
+
+@scenario
+def rename_two_clients():
+    """U / Y は押したクライアントだけが名前の入力に入り、打った名前が付く。"""
+    s = "t-rename"
+    a, b, ca, cb = two_clients(s)
+    try:
+        b.cmd("l")
+        expect_focus(s, cb, "rpg:c", "B が rpg へ")
+        b.cmd("u")
+        time.sleep(0.5)
+        b.send(b"xyz")
+        time.sleep(0.3)
+        a.send(b"q")  # A は名前の入力に入っていないので、A の打った文字はタブ名に入らない
+        time.sleep(0.3)
+        b.send(b"\r")
+        expect_names(s, ["dev:a", "dev:b", "rpg:xyz", "rpg:d"], "B の U → rpg:c の題名が xyz")
+        a.cmd("y")
+        time.sleep(0.5)
+        a.send(b"work\r")
+        expect_names(s, ["work:a", "work:b", "rpg:xyz", "rpg:d"], "A の Y → dev が work に")
+    finally:
+        b.close()
+        a.close()
         kill(s)
 
 

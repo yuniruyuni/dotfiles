@@ -54,6 +54,8 @@ struct State {
     hover_region: Option<Region>,
     hover_tab: Option<usize>,
     permitted: bool,
+    /// nav のキーを自分のプラグイン ID 宛てに差し替えたか
+    keys_bound: bool,
     /// nav: クライアントごとの、直前に見ていた(新しいタブの印が付いていない)タブのグループ。
     /// 新しいタブを、それを開いたクライアントがいたグループに入れるのに使う
     last_group: BTreeMap<ClientId, String>,
@@ -80,6 +82,25 @@ register_plugin!(State);
 /// 「グループ名:作業ディレクトリ名」に付け替えて、グループの末尾へ動かす。
 /// - "+tab": 直前に見ていたタブのグループに入れる(zellij 既定の「Tab #N」も同じ扱い)
 /// - "+group": 新しいグループ(new, new2, …)を作る
+const PERMISSIONS: &[PermissionType] = &[
+    PermissionType::ReadApplicationState,
+    PermissionType::ChangeApplicationState,
+    PermissionType::MessageAndLaunchOtherPlugins,
+    PermissionType::RunActionsAsUser,
+    // nav のキーを自分のプラグイン ID 宛てに差し替える(reconfigure)ため。
+    // 権限は install.sh が permissions.kdl に書く。足りないと全部の権限が許可待ちのまま止まるので、
+    // 権限を増やしたら install.sh も合わせる
+    PermissionType::Reconfigure,
+];
+/// nav が受けるキー(Ctrl+Super / Ctrl+Alt と組み合わせる)と、メッセージの名前。config.kdl と揃える
+const NAV_KEYS: &[(char, &str)] = &[
+    ('h', "prev_group"),
+    ('l', "next_group"),
+    ('n', "next"),
+    ('p', "prev"),
+    ('u', "rename_tab"),
+    ('y', "rename_group"),
+];
 const NEW_TAB: &str = "+tab";
 const NEW_GROUP: &str = "+group";
 
@@ -153,12 +174,7 @@ impl ZellijPlugin for State {
         self.marks.retain(|(m, _)| !m.is_empty());
         self.junction = cfg.get("junction").and_then(|v| v.parse().ok());
         self.bottom = cfg.get("position").map(|v| v == "bottom").unwrap_or(false);
-        request_permission(&[
-            PermissionType::ReadApplicationState,
-            PermissionType::ChangeApplicationState,
-            PermissionType::MessageAndLaunchOtherPlugins,
-            PermissionType::RunActionsAsUser,
-        ]);
+        request_permission(PERMISSIONS);
         subscribe(&[
             EventType::TabUpdate,
             EventType::PaneUpdate,
@@ -171,6 +187,10 @@ impl ZellijPlugin for State {
     fn update(&mut self, event: Event) -> bool {
         match event {
             Event::PermissionRequestResult(PermissionStatus::Granted) => {
+                if self.mode == Mode::Nav && !self.keys_bound {
+                    self.keys_bound = true;
+                    self.bind_keys_to_self();
+                }
                 self.permitted = true;
                 if self.mode != Mode::Nav {
                     // Alt+h/l などでフォーカスが入らないようにする(クリックは届く)
@@ -387,6 +407,30 @@ impl State {
         if let Some(t) = target {
             self.switch_to(t);
         }
+    }
+
+    // ------------------------------------------------ キーの割り当て
+    //
+    // config.kdl の MessagePlugin(URL 宛て)は、つないでいるクライアントの数だけあるインスタンス全部に届き、
+    // 誰が押したかも分からない。そのため、押していないクライアントのタブまで動いてしまう。
+    // MessagePluginId(プラグイン ID 宛て)なら、押したクライアントのインスタンスにだけ届く。ただしプラグイン ID は
+    // 起動するまで分からないので、nav が起動したときに自分の ID 宛てへ割り当てを差し替える。
+    // こうすると、どのタブを見るかは zellij の mirror_session の設定どおりになる(true なら全員、false なら押した人だけ)。
+    // 差し替えられなかった場合(権限が無いなど)は、config.kdl の割り当てがそのまま使われる。
+
+    fn bind_keys_to_self(&self) {
+        // rebind_keys は Action をプラグインから送るときに KeybindPipe の中身(名前や ID)が落ちるので、
+        // KDL の文字列で渡せる reconfigure を使う(既存の設定に重ねられる)
+        let me = get_plugin_ids().plugin_id;
+        let binds: String = NAV_KEYS
+            .iter()
+            .map(|(ch, name)| {
+                format!(
+                    "        bind \"Ctrl Super {ch}\" \"Ctrl Alt {ch}\" {{ MessagePluginId {me} {{ name \"{name}\"; }}; }}\n"
+                )
+            })
+            .collect();
+        reconfigure(format!("keybinds {{\n    shared_except \"locked\" {{\n{binds}    }}\n}}\n"), false);
     }
 
     // ------------------------------------------------ 新しいタブ

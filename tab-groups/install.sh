@@ -27,18 +27,21 @@ cp "$CARGO_TARGET_DIR/wasm32-wasip1/release/tab-groups.wasm" "$conf/plugins/tab-
 mv -f "$conf/plugins/tab-groups.wasm.new" "$conf/plugins/tab-groups.wasm"
 cp "$here/tab-groups.kdl" "$conf/layouts/tab-groups.kdl"
 
-# zellij は権限を、~ を展開した絶対パスで覚える
+# zellij は権限を、~ を展開した絶対パスで覚える。必要な権限が増えたときのため、既存の記述は書き直す
 wasm="$(cd "$conf/plugins" && pwd -P)/tab-groups.wasm"
+touch "$cache/permissions.kdl"
 for key in "$wasm" "$HOME/.config/zellij/plugins/tab-groups.wasm"; do
-    if ! grep -qF "\"$key\"" "$cache/permissions.kdl" 2>/dev/null; then
-        cat >> "$cache/permissions.kdl" <<PERM
+    awk -v k="\"$key\" {" '$0 == k { skip = 1; next } skip && $0 == "}" { skip = 0; next } !skip' \
+        "$cache/permissions.kdl" > "$cache/permissions.kdl.new"
+    cat >> "$cache/permissions.kdl.new" <<PERM
 "$key" {
     ReadApplicationState
     ChangeApplicationState
     MessageAndLaunchOtherPlugins
     RunActionsAsUser
+    Reconfigure
 }
 PERM
-    fi
+    mv -f "$cache/permissions.kdl.new" "$cache/permissions.kdl"
 done
 echo "installed: $conf/plugins/tab-groups.wasm, $conf/layouts/tab-groups.kdl"

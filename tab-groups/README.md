@@ -108,4 +108,6 @@ tab-groups/test/run.sh new_tab_basic   # 1 つだけ
 
 `test/scenarios.py` にシナリオを足せます。
 
-既知の制限があります。キーから届くメッセージには送り主のクライアントが入っていません。そのため、クライアントが 2 つ以上あると、移動(H / L / N / P)が押していないクライアントにも効くことがあります。
+クライアントが 2 つ以上あるときの H / L / N / P / U / Y は、zellij の `mirror_session` の設定に従います(`true` なら全員が一緒に動き、既定の `false` なら押したクライアントだけが動きます)。
+
+config.kdl の `MessagePlugin`(URL 宛て)はすべてのクライアントのインスタンスに届き、誰が押したかも分かりません。そのため nav は起動時に、これらのキーを自分のプラグイン ID 宛て(`MessagePluginId`)に差し替えます。この差し替えには `Reconfigure` の権限が要ります(install.sh が permissions.kdl に書きます)。
