@@ -40,6 +40,7 @@ for key in "$wasm" "$HOME/.config/zellij/plugins/tab-groups.wasm"; do
     MessageAndLaunchOtherPlugins
     RunActionsAsUser
     Reconfigure
+    RunCommands
 }
 PERM
     mv -f "$cache/permissions.kdl.new" "$cache/permissions.kdl"

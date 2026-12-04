@@ -61,6 +61,10 @@ struct State {
     last_group: BTreeMap<ClientId, String>,
     /// nav: タブの position ごとの、ターミナルのペイン ID(新しいタブの cwd を調べるのに使う)
     terminal_panes: BTreeMap<usize, u32>,
+    /// nav: 新しいタブを開くキーと、そのタブで動かすコマンド(設定の `command_tab`。「キー=コマンド」を ; 区切り)
+    command_keys: Vec<(String, String)>,
+    /// nav: シェルのペインをコマンドのペインに置き換える予定の新しいタブ (tab_id, コマンド, cwd, 作る前からあったペイン)
+    pending_commands: Vec<(usize, String, Option<String>, std::collections::BTreeSet<u32>)>,
     /// nav: 整え終えた新しいタブ(同じタブを二度扱わないため)
     adopted: std::collections::BTreeSet<usize>,
     /// nav: 名前の変更中の状態
@@ -91,6 +95,8 @@ const PERMISSIONS: &[PermissionType] = &[
     // 権限は install.sh が permissions.kdl に書く。足りないと全部の権限が許可待ちのまま止まるので、
     // 権限を増やしたら install.sh も合わせる
     PermissionType::Reconfigure,
+    // command_tab のタブで、シェルをコマンドのペインに置き換えるため
+    PermissionType::RunCommands,
 ];
 /// nav が受けるキー(Ctrl+Super / Ctrl+Alt と組み合わせる)と、メッセージの名前。config.kdl と揃える
 const NAV_KEYS: &[(char, &str)] = &[
@@ -100,6 +106,8 @@ const NAV_KEYS: &[(char, &str)] = &[
     ('p', "prev"),
     ('u', "rename_tab"),
     ('y', "rename_group"),
+    ('o', "new_tab"),
+    ('i', "new_group"),
 ];
 const NEW_TAB: &str = "+tab";
 const NEW_GROUP: &str = "+group";
@@ -173,6 +181,16 @@ impl ZellijPlugin for State {
         ];
         self.marks.retain(|(m, _)| !m.is_empty());
         self.junction = cfg.get("junction").and_then(|v| v.parse().ok());
+        self.command_keys = cfg
+            .get("command_tab")
+            .map(|v| {
+                v.split(';')
+                    .filter_map(|kv| kv.split_once('='))
+                    .map(|(k, c)| (k.trim().to_string(), c.trim().to_string()))
+                    .filter(|(k, c)| !k.is_empty() && !c.is_empty())
+                    .collect()
+            })
+            .unwrap_or_default();
         self.bottom = cfg.get("position").map(|v| v == "bottom").unwrap_or(false);
         request_permission(PERMISSIONS);
         subscribe(&[
@@ -228,10 +246,12 @@ impl ZellijPlugin for State {
                         .panes
                         .iter()
                         .filter_map(|(pos, ps)| {
-                            ps.iter().find(|p| !p.is_plugin && !p.is_floating).map(|p| (*pos, p.id))
+                            let tiled = || ps.iter().filter(|p| !p.is_plugin && !p.is_floating);
+                            tiled().find(|p| p.is_focused).or_else(|| tiled().next()).map(|p| (*pos, p.id))
                         })
                         .collect();
                     self.adopt_new_tabs();
+                    self.run_pending_commands(&manifest);
                 }
                 let me = get_plugin_ids().plugin_id;
                 let all: Vec<&PaneInfo> = manifest.panes.values().flatten().collect();
@@ -269,10 +289,8 @@ impl ZellijPlugin for State {
     }
 
     fn pipe(&mut self, msg: PipeMessage) -> bool {
-        // zellij はプラグインを(接続中のクライアントなどに応じて)複数のインスタンスで動かし、
-        // プラグイン宛てのメッセージは全インスタンスに配る。ここで受ける操作は、何回実行されても
-        // 同じ結果になるもの(移動・名前の変更)だけにする。タブを作る操作は、キー 1 回で 1 回だけ
-        // 実行される zellij の Run から tab-groups-new が行う。
+        // キーは bind_keys_to_self で自分のプラグイン ID 宛て(MessagePluginId)にしてあるので、
+        // 押したクライアントのインスタンスにだけ、1 回だけ届く。
         if self.mode != Mode::Nav {
             return false;
         }
@@ -284,6 +302,9 @@ impl ZellijPlugin for State {
             "rename_tab" => self.rename_tab(msg.payload.as_deref()),
             "rename_group" => self.rename_group(msg.payload.as_deref()),
             "move_tab" => self.move_tab_to_group(),
+            "new_tab" => self.create_tab(NewTabKind::InGroup, None),
+            "new_group" => self.create_tab(NewTabKind::NewGroup, None),
+            "new_command_tab" => self.create_tab(NewTabKind::InGroup, msg.payload),
             "goto_group" => {
                 if let Some(g) = msg.payload {
                     self.goto_group(&g);
@@ -429,15 +450,94 @@ impl State {
                     "        bind \"Ctrl Super {ch}\" \"Ctrl Alt {ch}\" {{ MessagePluginId {me} {{ name \"{name}\"; }}; }}\n"
                 )
             })
+            .chain(self.command_keys.iter().map(|(key, cmd)| {
+                let esc = |v: &str| v.replace('\\', "\\\\").replace('"', "\\\"");
+                format!(
+                    "        bind \"{}\" {{ MessagePluginId {me} {{ name \"new_command_tab\"; payload \"{}\"; }}; }}\n",
+                    esc(key),
+                    esc(cmd)
+                )
+            }))
             .collect();
         reconfigure(format!("keybinds {{\n    shared_except \"locked\" {{\n{binds}    }}\n}}\n"), false);
     }
 
     // ------------------------------------------------ 新しいタブ
     //
-    // タブはキーの割り当ての NewTab で作る(zellij がキー 1 回につき 1 回だけ実行する)。
-    // プラグインは複数インスタンスで動きうるので、ここでは作らずに、できたタブの名前と位置を整えるだけにする。
-    // 整えるのは、そのタブを今見ているクライアントのインスタンス(= NewTab を押したクライアント)だけ。
+    // キー(O / I / command_tab)は押したクライアントのインスタンスにだけ届くので、create_tab が最初から
+    // 正しい名前で 1 つだけ作る。zellij の NewTab や CLI で「+tab」「+group」の名前で作られたタブ
+    // (差し替え前の予備の割り当てなど)は、adopt_new_tabs が後から名前と位置を整える。
+
+    /// 新しいタブを、最初から「グループ名:ディレクトリ名」の名前で作り、グループの最後のタブの次へ置く。
+    /// cwd は今のタブでフォーカスのあるペインのもの。command があれば、そのタブのシェルをコマンドに置き換える。
+    fn create_tab(&mut self, kind: NewTabKind, command: Option<String>) {
+        let Some(cur) = self.active().cloned() else { return };
+        let cwd = self
+            .terminal_panes
+            .get(&cur.position)
+            .and_then(|p| get_pane_cwd(PaneId::Terminal(*p)).ok())
+            .map(|p| p.to_string_lossy().into_owned());
+        let title = cwd
+            .as_deref()
+            .and_then(|c| c.trim_end_matches('/').rsplit('/').next())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("shell")
+            .to_string();
+        let group = match kind {
+            NewTabKind::NewGroup => {
+                let groups = self.groups();
+                (1..)
+                    .map(|i| if i == 1 { "new".to_string() } else { format!("new{}", i) })
+                    .find(|n| !groups.contains(n))
+                    .unwrap()
+            }
+            NewTabKind::InGroup => self.split(&cur.name).0,
+        };
+        let before: std::collections::BTreeSet<u32> = self.terminal_panes.values().copied().collect();
+        let Some(id) = new_tab(Some(format!("{}{}{}", group, self.sep, title)), cwd.clone()) else {
+            return;
+        };
+        // 新しいタブは末尾にできる。同じグループの最後のタブの次へ動かす
+        let last = self.tabs.iter().filter(|t| self.split(&t.name).0 == group).map(|t| t.position).max();
+        if let Some(l) = last {
+            if l + 1 < self.tabs.len() {
+                run_action(
+                    Action::MoveTabToPosition { id: id as u64, position: (l + 1) as u64 },
+                    BTreeMap::new(),
+                );
+            }
+        }
+        if let Some(cmd) = command {
+            self.pending_commands.push((id, cmd, cwd, before));
+        }
+    }
+
+    /// 新しいタブのペインが見えたら、そのシェルをコマンドのペインに置き換える。
+    fn run_pending_commands(&mut self, manifest: &PaneManifest) {
+        if self.pending_commands.is_empty() {
+            return;
+        }
+        let pending = std::mem::take(&mut self.pending_commands);
+        for (tab_id, cmd, cwd, before) in pending {
+            // そのタブの position(TabUpdate が先に届いている必要がある)で、作る前に無かったペインを探す
+            let pane = self
+                .tabs
+                .iter()
+                .find(|t| t.tab_id == tab_id)
+                .and_then(|t| manifest.panes.get(&t.position))
+                .and_then(|ps| {
+                    ps.iter().find(|p| !p.is_plugin && !p.is_floating && !before.contains(&p.id))
+                });
+            let Some(pane) = pane else {
+                self.pending_commands.push((tab_id, cmd, cwd, before));
+                continue;
+            };
+            let mut words = cmd.split_whitespace().map(String::from);
+            let Some(path) = words.next() else { continue };
+            let run = CommandToRun { path: path.into(), args: words.collect(), cwd: cwd.map(Into::into), ..Default::default() };
+            open_command_pane_in_place_of_pane_id(PaneId::Terminal(pane.id), run, true, BTreeMap::new());
+        }
+    }
 
     /// そのタブを今見ているクライアント。このインスタンスのクライアントは active で、
     /// ほかのクライアントは other_focused_clients で分かる。

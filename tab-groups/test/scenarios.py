@@ -39,12 +39,12 @@ def setup() -> None:
     os.makedirs(f"{HOME}/.cache/zellij", exist_ok=True)
     with open(f"{HOME}/.cache/zellij/permissions.kdl", "w") as f:
         f.write(f'"{CONF}/plugins/tab-groups.wasm" {{\n    ReadApplicationState\n    ChangeApplicationState\n'
-                "    MessageAndLaunchOtherPlugins\n    RunActionsAsUser\n    Reconfigure\n}\n")
+                "    MessageAndLaunchOtherPlugins\n    RunActionsAsUser\n    Reconfigure\n    RunCommands\n}\n")
     for d in ("alpha", "beta", "gamma"):
         os.makedirs(f"{WORK}/{d}", exist_ok=True)
     # Ctrl q の wk-claude レイアウトが起動する claude の代わり
     with open("/usr/local/bin/claude", "w") as f:
-        f.write("#!/bin/sh\nexec /bin/bash\n")
+        f.write("#!/bin/sh\nwhile :; do sleep 1; done\n")
     os.chmod("/usr/local/bin/claude", 0o755)
 
 
@@ -59,6 +59,10 @@ def layout(tabs: list[tuple[str, str]], focus: int = 0) -> str:
     with open(path, "w") as f:
         f.write(tmpl[:-1] + body + "}\n")
     return path
+
+
+class Fail(Exception):
+    pass
 
 
 # ------------------------------------------------------------ zellij
@@ -79,8 +83,24 @@ def tabs(session: str) -> list[dict]:
     return sorted(out, key=lambda t: t["pos"])
 
 
+MARKERS = ("+tab", "+group")
+
+
 def names(session: str) -> list[str]:
-    return [t["name"] for t in tabs(session)]
+    out = [t["name"] for t in tabs(session)]
+    seen = [n for n in out if n in MARKERS]
+    if seen:
+        # 仮の名前は(差し替えた割り当てでは)一瞬でも見えてはいけない
+        raise Fail(f"仮の名前が見えた: {out}")
+    return out
+
+
+def pane_commands(session: str, tab_name: str) -> list[str]:
+    """そのタブのターミナルのペインで動いているコマンド。"""
+    tab_id = next(t["id"] for t in tabs(session) if t["name"] == tab_name)
+    panes = json.loads(zj(session, "action", "list-panes", "--json", "-a", "--command"))
+    return [p.get("pane_command") or p.get("terminal_command") or ""
+            for p in panes if not p.get("is_plugin") and p.get("tab_id") == tab_id]
 
 
 def focused(session: str) -> dict[int, str]:
@@ -160,10 +180,6 @@ class Client:
 
 
 # ------------------------------------------------------------ 判定
-
-class Fail(Exception):
-    pass
-
 
 def wait(desc: str, cond, timeout: float = 6.0):
     """cond() が真になるまで待つ。最後の値を返す。"""
@@ -360,6 +376,10 @@ def new_claude_tab():
     try:
         c.send(b"\x11")
         expect_names(s, ["dev:a", "dev:alpha", "rpg:c"], "Ctrl q → dev に 1 つ")
+        wait("新しいタブで claude が動く", lambda: any("claude" in x for x in pane_commands(s, "dev:alpha")))
+        cmds = pane_commands(s, "dev:alpha")
+        if len(cmds) != 1:
+            raise Fail(f"新しいタブのペインは 1 つのはず: {cmds}")
     finally:
         c.close()
         kill(s)
@@ -372,7 +392,9 @@ def new_tab_from_cli():
     c = start(s, [("dev:a", f"{WORK}/alpha"), ("rpg:c", f"{WORK}/gamma")], focus=1)
     try:
         zj(s, "action", "new-tab", "--name", "+tab", "--cwd", f"{WORK}/beta")
-        expect_names(s, ["dev:a", "rpg:c", "rpg:beta"], "CLI の +tab → rpg に入る")
+        # CLI は「+tab」の名前で作るので、仮の名前が見えるのは正しい。最後に整っていればよい
+        wait("CLI の +tab → rpg に入る",
+             lambda: [t["name"] for t in tabs(s)] == ["dev:a", "rpg:c", "rpg:beta"])
     finally:
         c.close()
         kill(s)

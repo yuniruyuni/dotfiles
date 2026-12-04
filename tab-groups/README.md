@@ -44,10 +44,10 @@ zellij のタブを、タブ名の「グループ名:題名」でグループに
   - 新しいタブ(`Ctrl+Cmd+O`)は、今のタブと同じグループに入ります。
   - どのタブも `Ctrl+Cmd+M` で好きなグループへ移せます。グループ名の変更は `Ctrl+Cmd+Y` です。
   - グループの無いタブ(`Tab #3` など)は、プラグインの設定 `default_group`(既定は `misc`)に入れて扱います。
-- 新しいタブは `NewTab` に `+tab` / `+group` という名前を付けて作ります。tab-groups がそれを見て、名前を「グループ名:作業ディレクトリ名」に付け替えます。
-  - `+tab`(と zellij 既定の `Tab #N`)は、直前に見ていたタブのグループの末尾に入れます。
-  - `+group` は、新しいグループ(`new`、`new2`、…)を作ります。
-  - レイアウトを指定した `NewTab { layout "…"; name "+tab"; }` でも同じです(workspace-keeper の `Ctrl q` は、これで claude のタブを作ります)。
+- 新しいタブは、最初から「グループ名:作業ディレクトリ名」の名前で作ります(作業ディレクトリは今のタブのフォーカスのあるペインのもの)。
+  - `Ctrl+Cmd+O` は今のグループの末尾に、`Ctrl+Cmd+I` は新しいグループ(`new`、`new2`、…)として末尾に作ります。
+  - nav の設定 `command_tab "キー=コマンド"`(`;` 区切りで複数)で、コマンドが動く新しいタブを今のグループに作るキーを足せます(dotfiles では `Ctrl q` で claude)。
+  - zellij の `NewTab` などで `+tab` / `+group` という名前のタブを作った場合(下の予備の割り当てや CLI)も、tab-groups が同じように名前と位置を整えます。zellij 既定の `Tab #N` は `+tab` と同じ扱いです。
 - 題名の先頭に状態マーク(既定は ⏳ 🔔 ✅。プラグインの設定 `busy` / `attention` / `done` で変更)があれば、バーのグループにも一番注意が必要なもの(🔔 > ✅ > ⏳)を出します。マークを付けるのは別のツールの役目です(workspace-keeper が Claude Code の状態を付けます)。
 
 ## 導入
@@ -71,9 +71,12 @@ load_plugins {
     // キーを受けて移動などをする役(画面には出ない)
     "file:~/.config/zellij/plugins/tab-groups.wasm" {
         mode "nav"
+        command_tab "Ctrl q=claude --dangerously-skip-permissions"
     }
 }
 
+// h/l/n/p/u/y/o/i と command_tab のキーは、nav が起動時に自分宛て(押したクライアントにだけ届く)へ差し替える。
+// ここに書くのは差し替え前の予備
 keybinds {
     shared_except "locked" {
         bind "Ctrl Super n" "Ctrl Alt n" { MessagePlugin "file:~/.config/zellij/plugins/tab-groups.wasm" { name "next"; mode "nav"; }; }
@@ -87,7 +90,8 @@ keybinds {
 
 zellij 0.46.1 で分かった制約と対処です。
 
-- zellij はプラグインを複数のインスタンスで動かすことがあり(接続中のクライアントごとなど)、プラグイン宛てのメッセージは全インスタンスに届きます。プラグインでタブを作ると、インスタンスの数だけタブができてしまいます。そのため、タブはキーの割り当ての `NewTab`(キー 1 回で 1 回だけ実行される)で作り、プラグインは名前と位置を整えるだけにしています。整えるのは、そのタブを今見ているクライアントのインスタンスだけです。
+- zellij はプラグインを接続中のクライアントごとのインスタンスで動かし、`MessagePlugin`(URL 宛て)は全インスタンスに届きます(送り主も分かりません)。プラグインでタブを作るとインスタンスの数だけできてしまうので、nav は起動時に `reconfigure` でキーを `MessagePluginId <自分の ID>` に差し替えます。これは押したクライアントのインスタンスにだけ届きます(`rebind_keys` は、プラグインから送ると `KeybindPipe` の中身が落ちるので使えません)。
+- 権限は `ReadApplicationState`・`ChangeApplicationState`・`MessageAndLaunchOtherPlugins`・`RunActionsAsUser`・`Reconfigure`・`RunCommands`(command_tab 用)です。permissions.kdl に足りない権限があると、全部が許可待ちのまま止まります。install.sh が書き直します。
 
 - プラグインへのキー入力では日本語が壊れます(文字コードの下位 1 バイトしか届かない)。名前の入力には zellij 自身のタブ名の入力(RenameTab モード)を使っています。
 - `children` をプラグインのペインと同じ分割に直接置くと、新しいタブを作れなくなります。`children` は `pane { }` で包みます。
@@ -99,7 +103,7 @@ zellij 0.46.1 で分かった制約と対処です。
 
 - コンテナの中の zellij はホストとソケットを共有しないので、ホストで動いている zellij のセッションには影響しません。
 - ダミーの端末は「kitty キーボードプロトコル対応」として振る舞います。そのため Ghostty と同じ形で Ctrl+Cmd のキーを送れます。
-- 新しいタブ(O / I / Ctrl q / CLI)、クライアント 2 つ、裏で作ったセッション(`wk restore` と同じ)、移動(N / P / H / L)を確かめます。
+- 新しいタブ(O / I / Ctrl q / CLI。仮の名前 `+tab` が見えないことも)、クライアント 2 つ、裏で作ったセッション(`wk restore` と同じ)、移動(N / P / H / L)を確かめます。
 
 ```sh
 tab-groups/test/run.sh                 # 全部
