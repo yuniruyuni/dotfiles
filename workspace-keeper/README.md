@@ -17,7 +17,6 @@ wk new [DIR] [-g GROUP] [-- CLAUDE_ARGS]   # 今のグループの末尾に clau
 wk rename-tabs [--dry-run] [--current-pane] [--all]
 wk adopt [ID...] [--all] [-g GROUP] [-s SESSION]   # zellij の外で動いている claude を zellij のタブへ移す
 wk forks [ID...] [-g GROUP]   # /fork などの裏のセッションを claude attach のタブで開く
-wk install-layout [--dry-run]  # Ctrl q 用のレイアウト wk-claude.kdl を作る(何度実行しても同じ)
 wk install-hooks [--dry-run]   # ~/.claude/settings.json に状態マーク用の hook を足す(何度実行しても同じ)
 wk hook                  # Claude Code の hook から呼ぶ(stdin に hook の JSON)
 ```
@@ -40,16 +39,9 @@ done = "✅"
 dotfiles の `setup.sh` が、次の 2 つと tab-groups の導入を行います(何度実行しても同じ結果になります)。
 
 1. `wk` に PATH を通す(dotfiles では `bin/wk` から呼んでいます)。
-2. `wk install-layout` で、`Ctrl q` の予備の割り当て用のレイアウト `wk-claude.kdl` を作る。
-3. `wk install-hooks` で、`~/.claude/settings.json` に hook を足す。
+2. `wk install-hooks` で、`~/.claude/settings.json` に hook を足す。
 
-`Ctrl q` は、tab-groups の nav の設定 `command_tab "Ctrl q=claude --dangerously-skip-permissions"` で、claude が動く新しいタブを今のグループの末尾に作ります(claude の引数を変えるときはここも直します)。
-
-config.kdl には、nav が割り当てを差し替える前に使う予備として、次の割り当ても書いておきます。claude を起動するタブのレイアウト `wk-claude.kdl` は、`wk install-layout` が tab-groups のレイアウトから作ります(claude の引数は `config.toml` の `claude_args`)。このファイルが無いと zellij の設定そのものが読めなくなるので、dotfiles にはできあがったものをコミットしてあります(`claude_args` を変えたときは `wk install-layout` で作り直します)。できたタブは、tab-groups が `+tab` の名前を見て、今のグループの末尾に入れます。
-
-```kdl
-bind "Ctrl q" { NewTab { layout "wk-claude"; name "+tab"; }; }
-```
+`Ctrl q` は、tab-groups の nav の設定 `command_tab "Ctrl q=claude --dangerously-skip-permissions"` で、claude が動く新しいタブを今のグループの末尾に作ります(`wk new` が使う `config.toml` の `claude_args` とは別に書きます)。
 
 ## save
 

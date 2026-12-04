@@ -146,14 +146,12 @@ keybinds clear-defaults=true {
         // Ctrl+Cmd(Super)は端末が kitty キーボードプロトコルで Super を送るときだけ届く。
         // Windows は Cmd が無いので Ctrl+Alt で同じ動きにする(Windows Terminal 側で sendInput が要るキーもある)。
         // h/l/n/p/u/y は、tab-groups の nav が起動時に自分のプラグイン ID 宛て(押したクライアントにだけ届く)へ差し替える。
+        // o(新しいタブ)/ i(新しいグループ)と、下の command_tab のキー(Ctrl q)は nav が起動時に足す。
+        // どれも最初から「グループ名:ディレクトリ名」の名前でタブを作る。
         bind "Ctrl Super h" "Ctrl Alt h" { MessagePlugin "file:~/.config/zellij/plugins/tab-groups.wasm" { name "prev_group"; mode "nav"; }; }  // 前のグループ
         bind "Ctrl Super l" "Ctrl Alt l" { MessagePlugin "file:~/.config/zellij/plugins/tab-groups.wasm" { name "next_group"; mode "nav"; }; }  // 次のグループ
         bind "Ctrl Super n" "Ctrl Alt n" { MessagePlugin "file:~/.config/zellij/plugins/tab-groups.wasm" { name "next"; mode "nav"; }; }  // グループ内の次のタブ(端で回り込む)
         bind "Ctrl Super p" "Ctrl Alt p" { MessagePlugin "file:~/.config/zellij/plugins/tab-groups.wasm" { name "prev"; mode "nav"; }; }  // グループ内の前のタブ(端で回り込む)
-        // 新しいタブ / 新しいグループ。tab-groups の nav が起動時に、最初から「グループ名:ディレクトリ名」で作る
-        // 割り当てに差し替える。ここの NewTab は差し替え前の予備(「+tab」「+group」の名前を見て後から整える)
-        bind "Ctrl Super o" "Ctrl Alt o" { NewTab { name "+tab"; }; }
-        bind "Ctrl Super i" "Ctrl Alt i" { NewTab { name "+group"; }; }
         bind "Ctrl Super u" "Ctrl Alt u" { MessagePlugin "file:~/.config/zellij/plugins/tab-groups.wasm" { name "rename_tab"; mode "nav"; }; }  // 今のタブの題名を変える
         bind "Ctrl Super y" "Ctrl Alt y" { MessagePlugin "file:~/.config/zellij/plugins/tab-groups.wasm" { name "rename_group"; mode "nav"; }; }  // 今のグループの名前を変える
         // 今のタブを別のグループへ移す(フローティングの fzf でグループを選ぶか、新しい名前を打つ)
@@ -169,9 +167,6 @@ keybinds clear-defaults=true {
         }
         // 右に分割して一時的なシェルを開く(exit か Ctrl d で閉じると分割も消える)
         bind "Ctrl y" { NewPane "right"; }
-        // 今のグループの末尾に、claude を開いた新しいタブを作る(レイアウト wk-claude は wk install-layout が作る)
-        // claude のタブ。nav の command_tab で差し替える(ここは差し替え前の予備)
-        bind "Ctrl q" { NewTab { layout "wk-claude"; name "+tab"; }; }
         bind "Alt i" { MoveTab "left"; }
         bind "Alt n" { NewPane; }
         bind "Alt o" { MoveTab "right"; }

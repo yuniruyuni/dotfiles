@@ -42,7 +42,7 @@ def setup() -> None:
                 "    MessageAndLaunchOtherPlugins\n    RunActionsAsUser\n    Reconfigure\n    RunCommands\n}\n")
     for d in ("alpha", "beta", "gamma"):
         os.makedirs(f"{WORK}/{d}", exist_ok=True)
-    # Ctrl q の wk-claude レイアウトが起動する claude の代わり
+    # Ctrl q(nav の command_tab)が起動する claude の代わり
     with open("/usr/local/bin/claude", "w") as f:
         f.write("#!/bin/sh\nwhile :; do sleep 1; done\n")
     os.chmod("/usr/local/bin/claude", 0o755)
@@ -370,7 +370,7 @@ def new_tab_two_clients():
 
 @scenario
 def new_claude_tab():
-    """Ctrl q(wk-claude レイアウトの NewTab)も同じように整う。"""
+    """Ctrl q(nav の command_tab)は、今のグループに claude が動くタブを 1 つ作る。"""
     s = "t-claude"
     c = start(s, [("dev:a", f"{WORK}/alpha"), ("rpg:c", f"{WORK}/gamma")], focus=0)
     try:
@@ -387,14 +387,13 @@ def new_claude_tab():
 
 @scenario
 def new_tab_from_cli():
-    """CLI の `zellij action new-tab --name +tab` も整う(クライアントがそのタブへ移るため)。"""
+    """CLI の名前の無い new-tab(zellij 既定の Tab #N)は default_group:ディレクトリ名 になる。"""
     s = "t-cli"
     c = start(s, [("dev:a", f"{WORK}/alpha"), ("rpg:c", f"{WORK}/gamma")], focus=1)
     try:
-        zj(s, "action", "new-tab", "--name", "+tab", "--cwd", f"{WORK}/beta")
-        # CLI は「+tab」の名前で作るので、仮の名前が見えるのは正しい。最後に整っていればよい
-        wait("CLI の +tab → rpg に入る",
-             lambda: [t["name"] for t in tabs(s)] == ["dev:a", "rpg:c", "rpg:beta"])
+        zj(s, "action", "new-tab", "--cwd", f"{WORK}/beta")
+        wait("CLI の new-tab → misc:beta",
+             lambda: [t["name"] for t in tabs(s)] == ["dev:a", "rpg:c", "misc:beta"])
     finally:
         c.close()
         kill(s)

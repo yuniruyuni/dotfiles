@@ -8,7 +8,6 @@
   wk new [DIR] [-g GROUP] [-- CLAUDE_ARGS]
   wk adopt [ID...] [--all] [-g GROUP]
   wk forks [ID...] [-g GROUP]
-  wk install-layout
   wk install-hooks
 
 個人用に作ったもので、無保証です。MIT License(同じフォルダの LICENSE を参照)。
@@ -1640,44 +1639,6 @@ def open_fork_tab(session_id: str, zname: str | None) -> None:
         pass
 
 
-# ---------------------------------------------------------------- install-layout
-
-CLAUDE_LAYOUT = "wk-claude"
-
-
-def cmd_install_layout(a) -> int:
-    """zellij のレイアウト ~/.config/zellij/layouts/wk-claude.kdl を作る(何度実行しても同じ結果になる)。
-
-    Ctrl q の `NewTab { layout "wk-claude"; name "+tab"; }` が使う。中身は default_layout(tab-groups)の
-    テンプレートに、claude を起動するタブを 1 つ足したもの。claude の引数は config.toml の claude_args。"""
-    lf = layout_file()
-    if lf is None:
-        sys.exit("config.kdl の default_layout が指すレイアウトが見つかりません")
-    text = lf.read_text().rstrip()
-    if not text.endswith("}"):
-        sys.exit(f"{lf} の形が想定と違います")
-    args = list(load_config().get("claude_args") or ["--dangerously-skip-permissions"])
-    tab = ("    tab {\n"
-           "        pane command=\"claude\" {\n"
-           + (f"            args {' '.join(kdl_str(x) for x in args)}\n" if args else "")
-           + "        }\n"
-           "    }\n")
-    out = (f"// wk install-layout が {lf.name} から作ったファイル。直接書き換えない\n"
-           + text[:-1].rstrip() + "\n" + tab + "}\n")
-    dst = lf.parent / f"{CLAUDE_LAYOUT}.kdl"
-    if dst.exists() and dst.read_text() == out:
-        print(f"{dst}: up to date")
-        return 0
-    if a.dry_run:
-        print(out)
-        return 0
-    tmp = dst.with_suffix(".kdl.tmp")
-    tmp.write_text(out)
-    os.replace(tmp, dst)
-    print(f"{dst}: written")
-    return 0
-
-
 # ---------------------------------------------------------------- install-hooks
 
 HOOK_EVENTS = ["UserPromptSubmit", "PostToolUse", "Stop", "Notification", "SessionStart", "SessionEnd"]
@@ -1903,10 +1864,6 @@ def main() -> int:
     p.add_argument("-s", "--session", help="zellij session (default: the current one)")
     p.add_argument("--dry-run", action="store_true")
     p.set_defaults(func=cmd_forks)
-
-    p = sub.add_parser("install-layout", help="write the zellij layout wk-claude.kdl used by Ctrl q")
-    p.add_argument("--dry-run", action="store_true")
-    p.set_defaults(func=cmd_install_layout)
 
     p = sub.add_parser("install-hooks", help="add the status hooks (wk hook) to ~/.claude/settings.json")
     p.add_argument("--command", help="path of wk to call (default: the bin/wk next to this script)")

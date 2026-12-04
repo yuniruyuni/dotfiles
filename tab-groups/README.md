@@ -47,7 +47,7 @@ zellij のタブを、タブ名の「グループ名:題名」でグループに
 - 新しいタブは、最初から「グループ名:作業ディレクトリ名」の名前で作ります(作業ディレクトリは今のタブのフォーカスのあるペインのもの)。
   - `Ctrl+Cmd+O` は今のグループの末尾に、`Ctrl+Cmd+I` は新しいグループ(`new`、`new2`、…)として末尾に作ります。
   - nav の設定 `command_tab "キー=コマンド"`(`;` 区切りで複数)で、コマンドが動く新しいタブを今のグループに作るキーを足せます(dotfiles では `Ctrl q` で claude)。
-  - zellij の `NewTab` などで `+tab` / `+group` という名前のタブを作った場合(下の予備の割り当てや CLI)も、tab-groups が同じように名前と位置を整えます。zellij 既定の `Tab #N` は `+tab` と同じ扱いです。
+  - 仮の名前で作って後から付け替えることはしません。zellij の `NewTab` や CLI で作ったタブは、付いた名前のまま扱います。ただし zellij 既定の名前(`Tab #N`)のタブは「`default_group`:ディレクトリ名」に付け替えます。
 - 題名の先頭に状態マーク(既定は ⏳ 🔔 ✅。プラグインの設定 `busy` / `attention` / `done` で変更)があれば、バーのグループにも一番注意が必要なもの(🔔 > ✅ > ⏳)を出します。マークを付けるのは別のツールの役目です(workspace-keeper が Claude Code の状態を付けます)。
 
 ## 導入
@@ -75,14 +75,12 @@ load_plugins {
     }
 }
 
-// h/l/n/p/u/y/o/i と command_tab のキーは、nav が起動時に自分宛て(押したクライアントにだけ届く)へ差し替える。
-// ここに書くのは差し替え前の予備
+// h/l/n/p/u/y は、nav が起動時に自分宛て(押したクライアントにだけ届く)へ差し替える。
+// o / i と command_tab のキーは nav が起動時に足すので、ここには書かない
 keybinds {
     shared_except "locked" {
         bind "Ctrl Super n" "Ctrl Alt n" { MessagePlugin "file:~/.config/zellij/plugins/tab-groups.wasm" { name "next"; mode "nav"; }; }
         // ほかに prev / next_group / prev_group / rename_tab / rename_group
-        bind "Ctrl Super o" "Ctrl Alt o" { NewTab { name "+tab"; }; }
-        bind "Ctrl Super i" "Ctrl Alt i" { NewTab { name "+group"; }; }
         bind "Ctrl Super m" "Ctrl Alt m" { Run "tab-groups-move" { floating true; close_on_exit true; width "60%"; height "40%"; x "20%"; y "20%"; }; }
     }
 }
@@ -103,7 +101,7 @@ zellij 0.46.1 で分かった制約と対処です。
 
 - コンテナの中の zellij はホストとソケットを共有しないので、ホストで動いている zellij のセッションには影響しません。
 - ダミーの端末は「kitty キーボードプロトコル対応」として振る舞います。そのため Ghostty と同じ形で Ctrl+Cmd のキーを送れます。
-- 新しいタブ(O / I / Ctrl q / CLI。仮の名前 `+tab` が見えないことも)、クライアント 2 つ、裏で作ったセッション(`wk restore` と同じ)、移動(N / P / H / L)を確かめます。
+- 新しいタブ(O / I / Ctrl q / CLI。仮の名前が見えないことも)、クライアント 2 つ、裏で作ったセッション(`wk restore` と同じ)、移動(N / P / H / L)を確かめます。
 
 ```sh
 tab-groups/test/run.sh                 # 全部
