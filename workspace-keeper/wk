@@ -21,6 +21,7 @@ import glob
 import json
 import os
 import re
+import shlex
 import shutil
 import signal
 import subprocess
@@ -105,6 +106,15 @@ def clean_claude_args(argv: list[str]) -> tuple[list[str], list[str]]:
             # 位置引数 = 初期プロンプト。resume 時に再送されると困るので落とす
             dropped.append(a); i += 1
     return keep, dropped
+
+
+def _env_claude_cmd(claude_args: list[str], tail: list[str]) -> tuple[str, list[str]]:
+    """claude の起動コマンドを組み立てる。
+    args があれば env 経由で _WK_CLAUDE_ARGS を渡し、なければ直接 claude を呼ぶ。
+    返り値は (command, args_list)。"""
+    if claude_args:
+        return "env", [f"_WK_CLAUDE_ARGS={shlex.join(claude_args)}", "claude"] + claude_args + tail
+    return "claude", claude_args + tail
 
 
 # ---------------------------------------------------------------- プロセス情報
@@ -196,10 +206,14 @@ def _parse_procargs(data: bytes) -> tuple[list[str], dict[str, str]]:
     env: dict[str, str] = {}
     for item in parts[argc:]:
         if not item:
-            break
+            # process.title が argv バッファを \0 で埋めると、argv と env の間に
+            # 大量の空パーツが挟まる。ここで break すると env を 1 つも読めなくなる。
+            continue
         if b"=" in item:
             k, v = item.split(b"=", 1)
             env[k.decode(errors="replace")] = v.decode(errors="replace")
+        else:
+            continue  # env 以外のデータ(末尾のパスなど)は読み飛ばす
     return argv, env
 
 
@@ -343,6 +357,13 @@ def discover() -> list[dict]:
         argv = proc_cmdline(pid)
         keep, dropped = clean_claude_args(argv[1:])
         env = proc_environ(pid)
+        # macOS: Node.js の process.title が argv バッファを上書きするため、
+        # proc_cmdline からフラグを読めないことがある。起動時に _WK_CLAUDE_ARGS
+        # 環境変数へ保存した引数をフォールバックとして使う。
+        if not keep:
+            saved = env.get("_WK_CLAUDE_ARGS", "")
+            if saved:
+                keep, _ = clean_claude_args(shlex.split(saved))
         z = None
         zname, zpane = env.get("ZELLIJ_SESSION_NAME"), env.get("ZELLIJ_PANE_ID")
         if zname and zpane is not None and zpane.isdigit():
@@ -950,8 +971,9 @@ def tab_kdl(it: dict, focus: bool = False) -> str:
                 f"            args \"attach\" {kdl_str(it['fork_id'])}\n"
                 f"        }}\n"
                 f"    }}")
-    args = " ".join(kdl_str(x) for x in it["args"] + ["--resume", it["session_id"]])
-    return (head + f"        pane command=\"claude\" {{\n"
+    cmd, cmd_args = _env_claude_cmd(it["args"], ["--resume", it["session_id"]])
+    args = " ".join(kdl_str(x) for x in cmd_args)
+    return (head + f"        pane command={kdl_str(cmd)} {{\n"
             f"            args {args}\n"
             f"        }}\n"
             f"    }}")
@@ -1194,8 +1216,13 @@ def cmd_restore(a) -> int:
     if state == "active":
         # 既存セッションに足す: 1 つずつ新しいタブで開き、そのグループの末尾へ動かす
         for it in items:
-            cmd = (["--", "claude"] + it["args"] + ["--resume", it["session_id"]] if it["kind"] == "claude"
-                   else ["--", "claude", "attach", it["fork_id"]] if it["kind"] == "fork" else [])
+            if it["kind"] == "claude":
+                c, ca = _env_claude_cmd(it["args"], ["--resume", it["session_id"]])
+                cmd = ["--", c] + ca
+            elif it["kind"] == "fork":
+                cmd = ["--", "claude", "attach", it["fork_id"]]
+            else:
+                cmd = []
             out = zj("action", "new-tab", "--no-focus", "-n", it["restore_tab_name"], "-c", it["cwd"],
                      *cmd, session=zname)
             tid = out.strip().splitlines()[-1] if out.strip() else ""
@@ -1523,8 +1550,9 @@ def cmd_new(a) -> int:
         group = parse_tab(tab)[0] or default_group()
     extra = a.claude_args[1:] if a.claude_args[:1] == ["--"] else a.claude_args
     args = list(load_config().get("claude_args") or ["--dangerously-skip-permissions"]) + extra
+    cmd, cmd_args = _env_claude_cmd(args, [])
     out = zj("action", "new-tab", "-n", make_tab(group, "", "claude"), "-c", cwd,
-             "--", "claude", *args, session=zname)
+             "--", cmd, *cmd_args, session=zname)
     tid = out.strip().splitlines()[-1] if out.strip() else ""
     if tid.isdigit():
         move_to_group_end(zname, int(tid), group)
