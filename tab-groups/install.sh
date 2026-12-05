@@ -3,17 +3,12 @@
 #   - ~/.config/zellij/plugins/tab-groups.wasm
 #   - ~/.config/zellij/layouts/tab-groups.kdl
 #   - permissions.kdl に権限を追記(細いサイドバーでは許可の確認画面が使えないため)
-#     Linux: ~/.cache/zellij/permissions.kdl / macOS: ~/Library/Caches/org.Zellij-Contributors.Zellij/permissions.kdl
+#     ~/.cache/zellij/permissions.kdl
 # グループの移動(tab-groups-move)と名前の変更(tab-groups-rename)は dotfiles の bin/ から使う。zellij の config.kdl の設定は README を参照。
 set -euo pipefail
 here="$(cd "$(dirname "$0")" && pwd)"
 conf="${ZELLIJ_CONFIG_DIR:-$HOME/.config/zellij}"
-# macOS の zellij は ~/Library/Caches/org.Zellij-Contributors.Zellij/ を使う
-if [ "$(uname)" = "Darwin" ]; then
-    cache="$HOME/Library/Caches/org.Zellij-Contributors.Zellij"
-else
-    cache="${XDG_CACHE_HOME:-$HOME/.cache}/zellij"
-fi
+cache="${XDG_CACHE_HOME:-$HOME/.cache}/zellij"
 # Windows 側のファイルシステム(/mnt/c など)でのビルドは遅いので、ビルド結果は手元に置く
 export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/tab-groups/target}"
 
