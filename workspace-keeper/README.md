@@ -13,7 +13,7 @@ zellij の作業場を保存・停止し、再起動後に戻すためのツー�
 wk save [--dry-run] [--force] [--timeout SEC] [-z ZELLIJ_SESSION]
 wk restore [SNAPSHOT] [--dry-run] [--no-attach] [--again] [--force] [-s SESSION]
 wk list [SNAPSHOT] | list --running
-wk new [DIR] [-g GROUP] [--agy] [-- ARGS]   # 今のグループの末尾に claude / agy のタブを作る(Ctrl q から呼ぶ)
+wk new [DIR] [-g GROUP] [--agy|--claude] [-- ARGS]   # 今のグループの末尾にエージェントのタブを作る
 wk rename-tabs [--dry-run] [--current-pane] [--all]
 wk adopt [ID...] [--all] [-g GROUP] [-s SESSION]   # zellij の外で動いている claude / agy を zellij のタブへ移す
 wk forks [ID...] [-g GROUP]   # /fork などの裏のセッションを claude attach のタブで開く
@@ -25,9 +25,10 @@ wk hook                  # Claude Code / agy の hook から呼ぶ(stdin に hoo
 
 ```toml
 default_group = "misc"     # グループ(タブ名の「グループ名:」)の無いタブを入れるグループ
+default_agent = "agy"      # wk new の既定エージェント ("claude" または "agy")
 pane_title_width = 60      # 会話の題名から付けるタブの題名の最大表示幅
 claude_args = ["--dangerously-skip-permissions"]   # wk new で claude に付ける引数
-agy_args = ["--dangerously-skip-permissions"]      # wk new --agy で agy に付ける引数
+agy_args = ["--dangerously-skip-permissions"]      # wk new で agy に付ける引数
 
 [marks]                    # 状態マーク(空文字にすると付けない)
 busy = "⏳"

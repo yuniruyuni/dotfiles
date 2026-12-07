@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import argparse
 import datetime as dt
+import fcntl
 import glob
 import json
 import os
@@ -407,24 +408,32 @@ def zj_terminal_panes(session: str) -> list[dict]:
 
 # ---------------------------------------------------------------- agy 状態・検出
 
-def _agy_summary(conv_id: str) -> dict | None:
-    """conversation_summaries.db から会話の title / preview / status を読む。"""
-    if not AGY_SUMMARIES_DB.exists():
-        return None
+def _agy_summaries(conv_ids: list[str]) -> dict[str, dict]:
+    """conversation_summaries.db から複数会話の title / preview / status を 1 クエリで一括取得する。"""
+    if not conv_ids or not AGY_SUMMARIES_DB.exists():
+        return {}
+    out: dict[str, dict] = {}
     try:
         con = sqlite3.connect(f"file:{AGY_SUMMARIES_DB}?mode=ro", uri=True, timeout=1.0)
         try:
-            row = con.execute(
-                "SELECT title, preview, status, not_fully_idle FROM conversation_summaries WHERE conversation_id = ?",
-                (conv_id,),
-            ).fetchone()
+            placeholders = ",".join("?" for _ in conv_ids)
+            rows = con.execute(
+                f"SELECT conversation_id, title, preview, status, not_fully_idle "
+                f"FROM conversation_summaries WHERE conversation_id IN ({placeholders})",
+                conv_ids,
+            ).fetchall()
         finally:
             con.close()
     except sqlite3.Error:
-        return None
-    if not row:
-        return None
-    return {"title": row[0] or "", "preview": row[1] or "", "status": row[2] or "", "not_fully_idle": bool(row[3])}
+        return {}
+    for cid, title, preview, status, nfi in rows:
+        out[cid] = {"title": title or "", "preview": preview or "", "status": status or "", "not_fully_idle": bool(nfi)}
+    return out
+
+
+def _agy_summary(conv_id: str) -> dict | None:
+    """conversation_summaries.db から会話の title / preview / status を読む。"""
+    return _agy_summaries([conv_id]).get(conv_id)
 
 
 def _agy_is_busy(summary: dict | None) -> bool:
@@ -470,6 +479,11 @@ def _agy_live_pid_conv() -> list[tuple[int, str]]:
             if not entry.name.isdigit():
                 continue
             pid = int(entry.name)
+            try:
+                if Path(f"/proc/{pid}/comm").read_text().strip() != "agy":
+                    continue
+            except OSError:
+                continue
             argv = proc_cmdline(pid)
             if not _agy_is_interactive(argv):
                 continue
@@ -551,7 +565,9 @@ def discover() -> list[dict]:
             "dropped_args": dropped,
             "zellij": _zellij_info_for_env(env, pane_cache),
         })
-    for pid, cid in _agy_live_pid_conv():
+    agy_pairs = _agy_live_pid_conv()
+    agy_sums = _agy_summaries([cid for _, cid in agy_pairs])
+    for pid, cid in agy_pairs:
         argv = proc_cmdline(pid)
         keep, dropped = clean_agy_args(argv[1:])
         env = proc_environ(pid)
@@ -559,7 +575,7 @@ def discover() -> list[dict]:
             saved = env.get("_WK_AGY_ARGS", "")
             if saved:
                 keep, _ = clean_agy_args(shlex.split(saved))
-        summary = _agy_summary(cid)
+        summary = agy_sums.get(cid)
         title = (summary.get("title") or summary.get("preview")) if summary else None
         found.append({
             "agent": "agy",
@@ -633,25 +649,38 @@ def resolve_snapshot(arg: str | None) -> Path:
     return p.resolve()
 
 
+def _pad_disp(s: str, width: int) -> str:
+    s = truncate(s, width)
+    return s + " " * max(0, width - disp_width(s))
+
+
 def print_table(sessions: list[dict], self_pid: int | None = None,
                 live: set[str] | None = None) -> None:
+    mk = marks()
     for s in sorted(sessions, key=sort_key):
         z = s.get("zellij") or {}
+        grp = parse_tab(z.get("tab_name"))[0] if z else None
         where = f"{z['session']}#tab{z.get('tab_position')}" if z else "(no zellij)"
+        if grp:
+            where = f"{where} [{grp}]"
+        ag = "agy" if (s.get("agent") or "claude") == "agy" else "cc"
+        st = get_status(s["session_id"])
+        if not st and s.get("status_at_save") == "busy":
+            st = "busy"
+        mark = mk.get(st, "")
         flags = []
-        if (s.get("agent") or "claude") == "agy":
-            flags.append("[agy]")
         if s.get("pid") == self_pid:
             flags.append("self")
-        if s.get("status_at_save") == "busy":
-            flags.append("busy")
+        if st:
+            flags.append(f"{mark}{st}" if mark else st)
         if "stopped" in s:
             flags.append("stopped" if s["stopped"] else "NOT-STOPPED")
         if s.get("restored_at"):
             flags.append("restored")
         if live is not None:
             flags.append("running" if s["session_id"] in live else "not-running")
-        print(f"  {where:<28} {s.get('name') or '-':<22} {s['session_id'][:8]}  "
+        name = _pad_disp(s.get("name") or "-", 32)
+        print(f"  {where:<26} {ag:<3} {name}  {s['session_id'][:8]}  "
               f"{s['cwd']}  {' '.join(flags)}")
         if s.get("dropped_args"):
             print(f"      dropped args: {s['dropped_args']}")
@@ -987,6 +1016,11 @@ def group_names() -> list[str]:
 
 def default_group() -> str:
     return load_config().get("default_group") or "misc"
+
+
+def default_agent() -> str:
+    v = load_config().get("default_agent")
+    return v if v in ("claude", "agy") else "claude"
 
 
 def pane_width() -> int:
@@ -1674,6 +1708,33 @@ def refresh_fork_tab(zname: str, tab_id: int, ps: list[dict], focused: set[int],
             zj("action", "rename-tab-by-id", str(tab_id), new, session=zname, check=False)
 
 
+def _run_refresh_debounced(targets: list[str], **kwargs) -> None:
+    """複数の hook が同時に rename-tabs を呼んでも 1 本にまとめる(flock + dirty フラグ)。"""
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    lock_path = STATE_DIR / "rename-tabs.lock"
+    dirty_path = STATE_DIR / "rename-tabs.dirty"
+    with lock_path.open("w") as lf:
+        try:
+            fcntl.flock(lf.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            try:
+                dirty_path.write_text(str(time.time()))
+            except OSError:
+                pass
+            return
+        try:
+            time.sleep(0.15)
+            for _ in range(3):
+                dirty_path.unlink(missing_ok=True)
+                tlist = targets or [n for n, st in zj_sessions().items() if st == "active"]
+                refresh_tabs(tlist, **kwargs)
+                if not dirty_path.exists():
+                    break
+                time.sleep(0.1)
+        finally:
+            fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
+
+
 def cmd_rename_tabs(a) -> int:
     pane_id = a.pane_id
     zsess = a.zellij_session
@@ -1683,7 +1744,13 @@ def cmd_rename_tabs(a) -> int:
         if not zsess or not (pid_env or "").isdigit():
             return 0
         pane_id = int(pid_env)
-    targets = [zsess] if zsess else [n for n, st in zj_sessions().items() if st == "active"]
+    targets = [zsess] if zsess else []
+    if getattr(a, "debounced", False):
+        _run_refresh_debounced(targets, pane_id=pane_id, overwrite_custom=a.all,
+                               width=a.width, dry_run=a.dry_run, quiet=a.quiet)
+        return 0
+    if not targets:
+        targets = [n for n, st in zj_sessions().items() if st == "active"]
     refresh_tabs(targets, pane_id=pane_id, overwrite_custom=a.all, width=a.width,
                  dry_run=a.dry_run, quiet=a.quiet)
     return 0
@@ -1722,7 +1789,10 @@ def cmd_hook(a) -> int:
             if "idle" in nt or "waiting for your input" in msg:
                 return 0  # 応答が終わって 60 秒放置した通知: 「完了」のままにする
             new = "attention"
-        elif ev in ("UserPromptSubmit", "PreInvocation", "PreToolUse", "PostToolUse"):
+        elif ev == "PreToolUse":
+            tool_name = ((data.get("toolCall") or {}).get("name") or "").lower()
+            new = "attention" if (is_agy and tool_name == "ask_question") else "busy"
+        elif ev in ("UserPromptSubmit", "PreInvocation", "PostToolUse"):
             new = "busy"
         elif ev == "Stop":
             new = "done"
@@ -1749,8 +1819,8 @@ def cmd_hook(a) -> int:
         set_status(sid, new)
         zsess = os.environ.get("ZELLIJ_SESSION_NAME")
         if is_agy:
-            # agy の hook は同期実行なので、タブ更新は裏プロセスへ逃がしてエージェントを待たせない
-            cmd = [sys.executable, str(Path(__file__).resolve()), "rename-tabs", "-q"]
+            # agy の hook は同期実行なので、タブ更新はデバウンス付きで裏プロセスへ逃がす
+            cmd = [sys.executable, str(Path(__file__).resolve()), "rename-tabs", "-q", "--debounced"]
             if zsess:
                 cmd += ["-z", zsess]
             subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
@@ -1785,7 +1855,7 @@ def cmd_new(a) -> int:
         tab = next((p.get("tab_name") for p in zj_panes(zname)
                     if not p.get("is_plugin") and str(p.get("id")) == me), None)
         group = parse_tab(tab)[0] or default_group()
-    agent = "agy" if a.agy else "claude"
+    agent = "agy" if a.agy else ("claude" if a.claude else default_agent())
     extra = a.claude_args[1:] if a.claude_args[:1] == ["--"] else a.claude_args
     cfg_key = "agy_args" if agent == "agy" else "claude_args"
     args = list(load_config().get(cfg_key) or ["--dangerously-skip-permissions"]) + extra
@@ -1924,6 +1994,7 @@ def _install_agy_hooks(want: str, dry_run: bool) -> None:
     desired = {
         "SessionStart": [dict(handler)],
         "PreInvocation": [dict(handler)],
+        "PreToolUse": [{"matcher": "ask_question", "hooks": [dict(handler)]}],
         "PostToolUse": [{"matcher": "*", "hooks": [dict(handler)]}],
         "Stop": [dict(handler)],
     }
@@ -2143,12 +2214,15 @@ def main() -> int:
     p.add_argument("--width", type=int, default=None, help="max display width of a tab name")
     p.add_argument("--dry-run", action="store_true")
     p.add_argument("-q", "--quiet", action="store_true")
+    p.add_argument("--debounced", action="store_true", help=argparse.SUPPRESS)
     p.set_defaults(func=cmd_rename_tabs)
 
     p = sub.add_parser("new", help="open a new claude/agy tab at the end of the current group")
     p.add_argument("dir", nargs="?", help="working directory (default: current directory)")
     p.add_argument("-g", "--group", help="group name; default: the group of the current tab")
-    p.add_argument("--agy", action="store_true", help="launch agy instead of claude")
+    ag_grp = p.add_mutually_exclusive_group()
+    ag_grp.add_argument("--agy", action="store_true", help="launch agy")
+    ag_grp.add_argument("--claude", action="store_true", help="launch claude")
     p.add_argument("claude_args", nargs=argparse.REMAINDER, help="extra args for claude/agy (after --)")
     p.set_defaults(func=cmd_new)
 
