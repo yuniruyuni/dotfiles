@@ -29,6 +29,8 @@ default_agent = "agy"      # wk new の既定エージェント ("claude" また
 pane_title_width = 60      # 会話の題名から付けるタブの題名の最大表示幅
 claude_args = ["--dangerously-skip-permissions"]   # wk new で claude に付ける引数
 agy_args = ["--dangerously-skip-permissions"]      # wk new で agy に付ける引数
+generate_titles = true     # ai-title の無い会話に、冒頭の発言から題名を作る(false で作らない)
+title_model = "haiku"      # 題名を作るときに claude -p に渡すモデル
 
 [marks]                    # 状態マーク(空文字にすると付けない)
 busy = "⏳"
@@ -42,8 +44,6 @@ dotfiles の `setup.sh` が、次の 2 つと tab-groups の導入を行いま�
 
 1. `wk` に PATH を通す(dotfiles では `bin/wk` から呼んでいます)。
 2. `wk install-hooks` で、`~/.claude/settings.json` に hook を足す。
-
-`Ctrl q` は、tab-groups の nav の設定 `command_tab "Ctrl q=claude --dangerously-skip-permissions"` で、claude が動く新しいタブを今のグループの末尾に作ります(`wk new` が使う `config.toml` の `claude_args` とは別に書きます)。
 
 ## save
 
@@ -71,6 +71,10 @@ dotfiles の `setup.sh` が、次の 2 つと tab-groups の導入を行いま�
   - それ以外は `default_group` に入れます。
 - シェルのタブは、保存時と同じディレクトリでシェルを開くだけです。そのとき動いていたコマンド(エディタや開発サーバーなど)は起動しません。
 - 題名は、自分で付けた題名があればそれ、無ければ transcript の最新の会話の題名(`ai-title`、`/rename` していれば `custom-title`)にします。
+- transcript に `ai-title` も `custom-title` も無い会話(Claude Code が題名を付けなかったもの)は、冒頭のユーザーの発言(最大 1500 文字)から `claude -p --model haiku` で題名を作ります。
+  - 生成は裏で動く `wk gen-title` が行います。1 回応答があり、最初の発言から 60 秒たった会話が対象です。
+  - 作った題名は `~/.local/state/workspace-keeper/generated-titles.json` に記録し、次からはそれを使います。あとで `ai-title` や `/rename` が付けば、そちらを優先します。
+  - 失敗したときは 10 分後に作り直します。理由は `hook.log` に残ります。
 - 復元先の zellij セッション:
   - `-s` で指定したもの、`config.toml` の `session_name`、今いるセッション、元のセッションの順に決めます。
   - そのセッションが無い(または EXITED の)場合は、全タブを含むレイアウトで新しく作ります。サイドバーなどは `config.kdl` の `default_layout`(tab-groups のレイアウト)のテンプレートを使います。
@@ -81,9 +85,7 @@ dotfiles の `setup.sh` が、次の 2 つと tab-groups の導入を行いま�
 
 ## new
 
-`wk new [DIR]` を zellij の中で実行すると、今のタブのグループ(`-g` で指定も可)の末尾に、DIR(省略時は今のディレクトリ)で claude を開いた新しいタブを作ります。claude には `config.toml` の `claude_args`(既定は `--dangerously-skip-permissions`)を付けます。タブ名は最初は「グループ名:claude」で、会話に題名が付くと hook がその題名に変えます。
-
-`Ctrl q` はこのコマンドではなく、zellij の `NewTab` で同じことをします(上の「導入」を参照)。コマンドから起動すると zellij の `Run` の小さな窓が一瞬開くためです。
+`wk new [DIR]` を zellij の中で実行すると、今のタブのグループ(`-g` で指定も可)の末尾に、DIR(省略時は今のディレクトリ)で claude を開いた新しいタブを作ります。claude には `config.toml` の `claude_args`(既定は無し)を付けます。claude はシェルの中で起動するので、終わるとそのタブはシェルに戻ります(restore も同じ)。タブ名は最初は「グループ名:claude」で、会話に題名が付くと hook がその題名に変えます。
 
 ## adopt
 

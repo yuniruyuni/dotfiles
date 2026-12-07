@@ -9,6 +9,7 @@
   wk adopt [ID...] [--all] [-g GROUP]
   wk forks [ID...] [-g GROUP]
   wk install-hooks
+  wk gen-title SESSION_ID   # 題名の無い会話に題名を作る(裏で自動的に呼ばれる)
 
 個人用に作ったもので、無保証です。MIT License(同じフォルダの LICENSE を参照)。
 """
@@ -742,6 +743,25 @@ def stop_one(s: dict, term_timeout: float = 10.0) -> None:
         s["stopped"] = True
 
 
+CLAUDE_EXIT_RE = re.compile(r"\[wk\] (?:claude|agy) が終了しました \(exit (\d+)\)(?: (\S+))?")
+
+
+def claude_in_shell(claude_argv: list[str], tag: str = "", agent: str = "claude") -> tuple[str, list[str]]:
+    """claude / agy をログインシェルの中で動かす (command, args)。手で打って起動したときと同じく、
+    終わるとそのペインはシェルに戻る。終わったことは CLAUDE_EXIT_RE の行で画面に残す
+    (シェルに戻るとペインのコマンドが変わるので、tag(session_id)でペインを探せるようにする)。"""
+    assert re.fullmatch(r"[\w-]*", tag), tag  # 下の "..." にそのまま入れるため
+    sh = os.environ.get("SHELL") or "/bin/sh"
+    mark = f"[wk] {agent} が終了しました (exit $?)" + (f" {tag}" if tag else "")
+    script = f'{shlex.join(claude_argv)}; echo "{mark}"; exec {shlex.quote(sh)} -i'
+    return sh, ["-ic", script]
+
+
+def looks_like_cmdline(t: str) -> bool:
+    """ペインの題名が、会話の題名ではなく claude / agy の起動コマンドそのものか。"""
+    return bool(re.search(r"(^|[\s/])(claude|agy)\s", t.lower())) and "--" in t
+
+
 ATTACH_RE = re.compile(r"(?:^|/)claude\s+attach\s+(\S+)")
 
 
@@ -1064,12 +1084,145 @@ def conversation_title(session_id: str, agent: str | None = None) -> str | None:
                             buf = buf.split(b"\n", 1)[0]  # 途中で切れた先頭行だけ持ち越す
             except OSError:
                 pass
+        if title is None and tr:
+            title = generated_title(session_id, tr)
     if title is None and agent != "claude":
         summary = _agy_summary(session_id)
         if summary:
             title = summary.get("title") or summary.get("preview") or None
     _title_cache[session_id] = title
     return title
+
+
+# ai-title も /rename も無い会話には、会話の冒頭から題名を作って使う(claude -p を裏で呼ぶ)
+
+GEN_TITLES_FILE = STATE_DIR / "generated-titles.json"
+GEN_PENDING_DIR = STATE_DIR / "title-gen"
+GEN_RETRY_SEC = 600   # 生成中(または失敗)の印がこれより新しければ、もう一度は起動しない
+GEN_MIN_AGE_SEC = 60  # 会話が始まってすぐは Claude Code が ai-title を付けるのを待つ
+
+
+def load_generated_titles() -> dict[str, str]:
+    try:
+        d = json.loads(GEN_TITLES_FILE.read_text())
+        return d if isinstance(d, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def transcript_opening(path: Path, limit: int = 1500) -> tuple[str, bool, float | None]:
+    """(冒頭のユーザーの発言をつないだもの, 応答があるか, 最初の発言の時刻)。"""
+    texts: list[str] = []
+    total = 0
+    answered = False
+    first_ts = None
+    try:
+        with path.open("rb") as f:
+            for line in f:
+                if b'"type":"user"' not in line and b'"type":"assistant"' not in line:
+                    continue
+                try:
+                    d = json.loads(line)
+                except ValueError:
+                    continue
+                if d.get("type") == "assistant":
+                    answered = True
+                    if total >= limit:
+                        break
+                    continue
+                if d.get("type") != "user" or d.get("isMeta") or total >= limit:
+                    continue
+                c = (d.get("message") or {}).get("content")
+                if isinstance(c, list):
+                    c = "\n".join(x.get("text", "") for x in c if isinstance(x, dict) and x.get("type") == "text")
+                c = (c or "").strip()
+                if not c or c.startswith("<"):  # コマンドの出力などは除く
+                    continue
+                if first_ts is None and d.get("timestamp"):
+                    try:
+                        first_ts = dt.datetime.fromisoformat(d["timestamp"].replace("Z", "+00:00")).timestamp()
+                    except ValueError:
+                        pass
+                texts.append(c[: limit - total])
+                total += len(texts[-1])
+    except OSError:
+        pass
+    return "\n---\n".join(texts), answered, first_ts
+
+
+def generated_title(session_id: str, tr: Path) -> str | None:
+    """生成済みの題名。無ければ裏で生成を始めて None を返す(できたらタブ名を付け直す)。"""
+    t = load_generated_titles().get(session_id)
+    if t or load_config().get("generate_titles") is False or os.environ.get("WK_NO_HOOK"):
+        return t
+    mark = GEN_PENDING_DIR / session_id
+    try:
+        if time.time() - mark.stat().st_mtime < GEN_RETRY_SEC:
+            return None
+    except OSError:
+        pass
+    text, answered, first_ts = transcript_opening(tr)
+    if not text or not answered or (first_ts and time.time() - first_ts < GEN_MIN_AGE_SEC):
+        return None
+    try:
+        GEN_PENDING_DIR.mkdir(parents=True, exist_ok=True)
+        mark.touch()
+        subprocess.Popen([sys.executable, os.path.abspath(__file__), "gen-title", session_id],
+                         env=clean_env(), stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                         stderr=subprocess.DEVNULL, start_new_session=True)
+    except OSError:
+        pass
+    return None
+
+
+TITLE_PROMPT = (
+    "次は Claude Code での会話の冒頭にあるユーザーの発言です。この会話の内容を表す短い題名を付けてください。\n"
+    "- 発言と同じ言語で、日本語なら 20 文字以内\n"
+    "- 題名だけを 1 行で出力する(説明・引用符・記号の飾りは付けない)\n\n"
+    "<発言>\n{text}\n</発言>"
+)
+
+
+def cmd_gen_title(a) -> int:
+    """会話の冒頭から題名を作って記録し、タブ名を付け直す(generated_title が裏で起動する)。"""
+    sid = a.session_id
+    tr = find_transcript(sid)
+    text = transcript_opening(tr)[0] if tr else ""
+    if not text:
+        return 1
+    model = load_config().get("title_model") or "haiku"
+    env = clean_env() | {"WK_NO_HOOK": "1"}
+    try:
+        r = subprocess.run(["claude", "-p", "--model", model, "--no-session-persistence",
+                            "--setting-sources", "", "--tools", "", "--",
+                            TITLE_PROMPT.format(text=text)],
+                           env=env, capture_output=True, text=True, timeout=120, stdin=subprocess.DEVNULL)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        hook_log(f"gen-title {sid[:8]} failed: {e!r}")
+        return 1
+    lines = [l.strip() for l in r.stdout.splitlines() if l.strip()]
+    title = lines[0].strip("「」『』\"'`*# ").strip() if lines else ""
+    if r.returncode != 0 or not title:
+        hook_log(f"gen-title {sid[:8]} failed: rc={r.returncode} {r.stderr.strip()[:200]}")
+        return 1
+    title = truncate(title, 60)
+    import fcntl
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    with (STATE_DIR / ".generated-titles.lock").open("w") as lk:
+        fcntl.flock(lk, fcntl.LOCK_EX)  # 並行して生成したものを取りこぼさない
+        cur = load_generated_titles()
+        cur[sid] = title
+        tmp = STATE_DIR / f".generated-titles.{os.getpid()}"
+        tmp.write_text(json.dumps(cur, ensure_ascii=False, indent=1))
+        os.replace(tmp, GEN_TITLES_FILE)
+    try:
+        (GEN_PENDING_DIR / sid).unlink()
+    except OSError:
+        pass
+    hook_log(f"gen-title {sid[:8]} {title}")
+    _title_cache.pop(sid, None)
+    refresh_tabs([n for n, st in zj_sessions().items() if st == "active"], quiet=True)
+    return 0
 
 
 # ---------------------------------------------------------------- restore
@@ -1107,8 +1260,7 @@ def clean_title(title: str | None) -> str | None:
     if not title:
         return None
     t = re.sub(r"^[^\w]+", "", title).strip()
-    if (not t or (t.lower().startswith(("claude ", "agy ")) and "--" in t)
-            or t in ("Claude Code", "claude", "agy", "Antigravity")):
+    if not t or looks_like_cmdline(t) or t in ("Claude Code", "claude", "agy", "Antigravity"):
         return None
     return t
 
@@ -1218,8 +1370,9 @@ def tab_kdl(it: dict, focus: bool = False) -> str:
                 f"    }}")
     agent = it.get("agent") or "claude"
     cmd, cmd_args = _env_agent_cmd(agent, it["args"], ["--resume", it["session_id"]])
-    args = " ".join(kdl_str(x) for x in cmd_args)
-    return (head + f"        pane command={kdl_str(cmd)} {{\n"
+    sh, sh_args = claude_in_shell([cmd, *cmd_args], it["session_id"], agent)
+    args = " ".join(kdl_str(x) for x in sh_args)
+    return (head + f"        pane command={kdl_str(sh)} close_on_exit=true {{\n"
             f"            args {args}\n"
             f"        }}\n"
             f"    }}")
@@ -1326,13 +1479,22 @@ TRUST_PROMPT = re.compile(r"trust this folder|Is this a project you created or o
 
 def pane_state(zname: str, session_id: str) -> tuple[str, str]:
     """復元したペインの画面から、起動していない理由を推定する。(kind, 詳細)"""
-    pane = next((p for p in zj_terminal_panes(zname)
-                 if session_id in (p.get("pane_command") or "")), None)
+    panes = zj_terminal_panes(zname)
+    pane = next((p for p in panes if session_id in (p.get("pane_command") or "")), None)
     if pane is None:
+        # claude が終わってシェルに戻ると、ペインのコマンドから session_id が消える。終了の行で探す
+        for p in panes:
+            screen = zj("action", "dump-screen", "-p", str(p["id"]), session=zname, check=False)
+            m = next((m for m in CLAUDE_EXIT_RE.finditer(screen) if m.group(2) == session_id), None)
+            if m:
+                return "exited", f"claude が終了しました(exit {m.group(1)})"
         return "no-pane", "ペインが見つかりません"
     if pane.get("exited"):
         return "exited", f"claude が終了しました(exit {pane.get('exit_status')})"
     screen = zj("action", "dump-screen", "-p", str(pane["id"]), session=zname, check=False)
+    m = CLAUDE_EXIT_RE.search(screen)
+    if m:
+        return "exited", f"claude が終了しました(exit {m.group(1)})"
     if TRUST_PROMPT.search(screen):
         return "trust", "フォルダの信頼確認で待っています(タブを開いて Yes を選んでください)"
     tail = [l.strip() for l in screen.splitlines() if l.strip()][-3:]
@@ -1473,7 +1635,8 @@ def cmd_restore(a) -> int:
             if it["kind"] == "claude":
                 ag = it.get("agent") or "claude"
                 c, ca = _env_agent_cmd(ag, it["args"], ["--resume", it["session_id"]])
-                cmd = ["--", c] + ca
+                sh, sh_args = claude_in_shell([c, *ca], it["session_id"], ag)
+                cmd = ["--close-on-exit", "--", sh, *sh_args]
             elif it["kind"] == "fork":
                 cmd = ["--", "claude", "attach", it["fork_id"]]
             else:
@@ -1618,7 +1781,7 @@ def refresh_tabs(targets: list[str], pane_id: int | None = None, overwrite_custo
                         or sess["session_id"][:8]
                     base = truncate(t, pane_width())
                     ours = (not curp or curp in auto or curp == base or clean_title(curp) == t
-                            or (curp.lower().startswith(("claude ", "agy ")) and "--" in curp))
+                            or looks_like_cmdline(curp))
                     if not ours and not overwrite_custom:
                         base = curp
                     else:
@@ -1772,6 +1935,8 @@ def hook_log(msg: str) -> None:
 
 def cmd_hook(a) -> int:
     """Claude Code / agy の hook から呼ばれ、状態を記録してタブ名を更新する。失敗しても 0 で返る。"""
+    if os.environ.get("WK_NO_HOOK"):
+        return 0  # gen-title が呼んだ claude -p
     try:
         data = json.loads(sys.stdin.read() or "{}")
     except ValueError:
@@ -1850,7 +2015,7 @@ def cmd_new(a) -> int:
         sys.exit(f"no such directory: {cwd}")
     group = a.group
     if not group:
-        # 呼び出したペイン(Ctrl q の Run ならフローティング)のいるタブのグループ
+        # 呼び出したペインのいるタブのグループ
         me = os.environ.get("ZELLIJ_PANE_ID")
         tab = next((p.get("tab_name") for p in zj_panes(zname)
                     if not p.get("is_plugin") and str(p.get("id")) == me), None)
@@ -1860,8 +2025,9 @@ def cmd_new(a) -> int:
     cfg_key = "agy_args" if agent == "agy" else "claude_args"
     args = list(load_config().get(cfg_key) or ["--dangerously-skip-permissions"]) + extra
     cmd, cmd_args = _env_agent_cmd(agent, args, [])
+    sh, sh_args = claude_in_shell([cmd, *cmd_args], agent=agent)
     out = zj("action", "new-tab", "-n", make_tab(group, "", agent), "-c", cwd,
-             "--", cmd, *cmd_args, session=zname)
+             "--close-on-exit", "--", sh, *sh_args, session=zname)
     tid = out.strip().splitlines()[-1] if out.strip() else ""
     if tid.isdigit():
         move_to_group_end(zname, int(tid), group)
@@ -2249,6 +2415,10 @@ def main() -> int:
     p.add_argument("--command", help="path of wk to call (default: the bin/wk next to this script)")
     p.add_argument("--dry-run", action="store_true")
     p.set_defaults(func=cmd_install_hooks)
+
+    p = sub.add_parser("gen-title", help="make a title from the start of a conversation that has none")
+    p.add_argument("session_id")
+    p.set_defaults(func=cmd_gen_title)
 
     p = sub.add_parser("hook", help="entry point for Claude Code hooks (reads hook JSON on stdin)")
     p.set_defaults(func=cmd_hook)

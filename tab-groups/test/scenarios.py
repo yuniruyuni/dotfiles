@@ -14,6 +14,7 @@ import fcntl
 import json
 import os
 import pty
+import re
 import select
 import shutil
 import struct
@@ -375,8 +376,14 @@ def new_tab_two_clients():
 
 @scenario
 def new_claude_tab():
-    """Ctrl q(nav の command_tab)は、今のグループに claude が動くタブを 1 つ作る。"""
+    """Ctrl q(nav の command_tab)は、今のグループに claude が動くタブを 1 つ作る。
+    dotfiles の config.kdl は command_tab を使っていないので、このシナリオの間だけ足す。"""
     s = "t-claude"
+    conf = f"{CONF}/config.kdl"
+    orig = open(conf).read()
+    with open(conf, "w") as f:
+        f.write(re.sub(r'(load_plugins \{.*?mode "nav"\n)', r'\1        command_tab "Ctrl q=claude"\n',
+                       orig, count=1, flags=re.S))
     c = start(s, [("dev:a", f"{WORK}/alpha"), ("rpg:c", f"{WORK}/gamma")], focus=0)
     try:
         c.send(b"\x11")
@@ -388,6 +395,8 @@ def new_claude_tab():
     finally:
         c.close()
         kill(s)
+        with open(conf, "w") as f:
+            f.write(orig)
 
 
 @scenario

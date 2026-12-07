@@ -85,7 +85,7 @@ const PERMISSIONS: &[PermissionType] = &[
     // 権限は install.sh が permissions.kdl に書く。足りないと全部の権限が許可待ちのまま止まるので、
     // 権限を増やしたら install.sh も合わせる
     PermissionType::Reconfigure,
-    // command_tab のタブで、シェルをコマンドのペインに置き換えるため
+    // command_tab のタブで、シェルをコマンドのペインに置き換えるためと、名前を変える入力欄(tab-groups-rename)を開くため
     PermissionType::RunCommands,
 ];
 /// nav が受けるキー(Ctrl+Super / Ctrl+Alt と組み合わせる)と、メッセージの名前。config.kdl と揃える

@@ -46,7 +46,7 @@ zellij のタブを、タブ名の「グループ名:題名」でグループに
   - グループの無いタブ(`Tab #3` など)は、プラグインの設定 `default_group`(既定は `misc`)に入れて扱います。
 - 新しいタブは、最初から「グループ名:作業ディレクトリ名」の名前で作ります(作業ディレクトリは今のタブのフォーカスのあるペインのもの)。
   - `Ctrl+Cmd+O` は今のグループの末尾に、`Ctrl+Cmd+I` は新しいグループ(`new`、`new2`、…)として末尾に作ります。
-  - nav の設定 `command_tab "キー=コマンド"`(`;` 区切りで複数)で、コマンドが動く新しいタブを今のグループに作るキーを足せます(dotfiles では `Ctrl q` で claude)。
+  - nav の設定 `command_tab "キー=コマンド"`(`;` 区切りで複数)で、コマンドが動く新しいタブを今のグループに作るキーを足せます。
   - 仮の名前で作って後から付け替えることはしません。zellij の `NewTab` や CLI で作ったタブは、付いた名前のまま扱います。ただし zellij 既定の名前(`Tab #N`)のタブは「`default_group`:ディレクトリ名」に付け替えます。
 - 題名の先頭に状態マーク(既定は ⏳ 🔔 ✅。プラグインの設定 `busy` / `attention` / `done` で変更)があれば、バーのグループにも一番注意が必要なもの(🔔 > ✅ > ⏳)を出します。マークを付けるのは別のツールの役目です(workspace-keeper が Claude Code の状態を付けます)。
 
@@ -72,7 +72,7 @@ load_plugins {
     // キーを受けて移動などをする役(画面には出ない)
     "file:~/.config/zellij/plugins/tab-groups.wasm" {
         mode "nav"
-        command_tab "Ctrl q=claude --dangerously-skip-permissions"
+        // command_tab "Ctrl q=lazygit"   // 使うときだけ。キーでコマンドが動くタブを今のグループに作る
     }
 }
 
@@ -92,7 +92,7 @@ keybinds {
 zellij 0.46.1 で分かった制約と対処です。
 
 - zellij はプラグインを接続中のクライアントごとのインスタンスで動かし、`MessagePlugin`(URL 宛て)は全インスタンスに届きます(送り主も分かりません)。プラグインでタブを作るとインスタンスの数だけできてしまうので、nav は起動時に `reconfigure` でキーを `MessagePluginId <自分の ID>` に差し替えます。これは押したクライアントのインスタンスにだけ届きます(`rebind_keys` は、プラグインから送ると `KeybindPipe` の中身が落ちるので使えません)。
-- 権限は `ReadApplicationState`・`ChangeApplicationState`・`MessageAndLaunchOtherPlugins`・`RunActionsAsUser`・`Reconfigure`・`RunCommands`(command_tab 用)です。permissions.kdl に足りない権限があると、全部が許可待ちのまま止まります。install.sh が書き直します。
+- 権限は `ReadApplicationState`・`ChangeApplicationState`・`MessageAndLaunchOtherPlugins`・`RunActionsAsUser`・`Reconfigure`・`RunCommands`(command_tab のタブと、名前を変える入力欄のため)です。permissions.kdl に足りない権限があると、全部が許可待ちのまま止まります。install.sh が書き直します。
 
 - プラグインへのキー入力では日本語が壊れます(文字コードの下位 1 バイトしか届かない)。名前の入力は、フローティングのペインで動かす `tab-groups-rename`(端末の入力欄)で受けます。
 - `children` をプラグインのペインと同じ分割に直接置くと、新しいタブを作れなくなります。`children` は `pane { }` で包みます。
@@ -104,7 +104,7 @@ zellij 0.46.1 で分かった制約と対処です。
 
 - コンテナの中の zellij はホストとソケットを共有しないので、ホストで動いている zellij のセッションには影響しません。
 - ダミーの端末は「kitty キーボードプロトコル対応」として振る舞います。そのため Ghostty と同じ形で Ctrl+Cmd のキーを送れます。
-- 新しいタブ(O / I / Ctrl q / CLI。仮の名前が見えないことも)、クライアント 2 つ、裏で作ったセッション(`wk restore` と同じ)、移動(N / P / H / L)を確かめます。
+- 新しいタブ(O / I / command_tab(テストでは Ctrl q)/ CLI。仮の名前が見えないことも)、クライアント 2 つ、裏で作ったセッション(`wk restore` と同じ)、移動(N / P / H / L)を確かめます。
 
 ```sh
 tab-groups/test/run.sh                 # 全部
