@@ -1,32 +1,33 @@
 # workspace-keeper (`wk`)
 
-> **個人用に作ったツールです。無保証で、サポートや互換性の維持もしません。** 使う場合は自己責任でお願いします。zellij 0.46.1 と Claude Code の今の内部形式(`~/.claude/sessions/*.json`、transcript の jsonl)に依存しているので、どちらかが変わると動かなくなることがあります。ライセンスは [MIT](LICENSE) です。
+> **個人用に作ったツールです。無保証で、サポートや互換性の維持もしません。** 使う場合は自己責任でお願いします。zellij 0.46.1 と Claude Code / Antigravity CLI (`agy`) の今の内部形式(`~/.claude/sessions/*.json`、transcript の jsonl、`~/.gemini/antigravity-cli/presence/*.lock`、`conversation_summaries.db`)に依存しているので、どちらかが変わると動かなくなることがあります。ライセンスは [MIT](LICENSE) です。
 
 zellij の作業場を保存・停止し、再起動後に戻すためのツールです。
 
-- 再起動の前に `wk save` で、動いている Claude Code セッションと、同じ zellij セッションのシェルのタブをすべて記録して止めます。
-- 再起動後に `wk restore` で、1 つの zellij セッションの中に claude とシェルを 1 つ 1 タブで、元の並び順に戻します(claude は `--resume`、シェルは同じディレクトリで開くだけ)。
+- 再起動の前に `wk save` で、動いている Claude Code / `agy` セッションと、同じ zellij セッションのシェルのタブをすべて記録して止めます。
+- 再起動後に `wk restore` で、1 つの zellij セッションの中に claude / agy とシェルを 1 つ 1 タブで、元の並び順に戻します(claude / agy は `--resume`、シェルは同じディレクトリで開くだけ)。
 - タブ名は、zellij プラグイン [tab-groups](../tab-groups/) の決まりに合わせて「グループ名:状態マーク 題名」にします。tab-groups が無くても動きますが、その場合はタブ名がそのまま見えるだけです。
-- Claude Code の hook から、各 claude の状態(応答中・回答待ち・完了)をタブ名に表示します。
+- Claude Code / `agy` の hook から、各セッションの状態(応答中・回答待ち・完了)をタブ名に表示します。
 
 ```
 wk save [--dry-run] [--force] [--timeout SEC] [-z ZELLIJ_SESSION]
 wk restore [SNAPSHOT] [--dry-run] [--no-attach] [--again] [--force] [-s SESSION]
 wk list [SNAPSHOT] | list --running
-wk new [DIR] [-g GROUP] [-- CLAUDE_ARGS]   # 今のグループの末尾に claude のタブを作る(Ctrl q から呼ぶ)
+wk new [DIR] [-g GROUP] [--agy] [-- ARGS]   # 今のグループの末尾に claude / agy のタブを作る(Ctrl q から呼ぶ)
 wk rename-tabs [--dry-run] [--current-pane] [--all]
-wk adopt [ID...] [--all] [-g GROUP] [-s SESSION]   # zellij の外で動いている claude を zellij のタブへ移す
+wk adopt [ID...] [--all] [-g GROUP] [-s SESSION]   # zellij の外で動いている claude / agy を zellij のタブへ移す
 wk forks [ID...] [-g GROUP]   # /fork などの裏のセッションを claude attach のタブで開く
-wk install-hooks [--dry-run]   # ~/.claude/settings.json に状態マーク用の hook を足す(何度実行しても同じ)
-wk hook                  # Claude Code の hook から呼ぶ(stdin に hook の JSON)
+wk install-hooks [--dry-run]   # ~/.claude/settings.json と ~/.gemini/config/hooks.json に状態マーク用の hook を足す(何度実行しても同じ)
+wk hook                  # Claude Code / agy の hook から呼ぶ(stdin に hook の JSON)
 ```
 
-対応している環境は Linux(WSL を含む)と macOS です。Linux はプロセスの情報を `/proc` から、macOS は `sysctl` と `ps`・`lsof` から読みます。必要なものは Python 3.9 以上(設定ファイルを読むには 3.11 以上)、zellij 0.46、Claude Code です。設定ファイルは `~/.config/workspace-keeper/config.toml` です(無くても動きます)。
+対応している環境は Linux(WSL を含む)と macOS です。Linux はプロセスの情報を `/proc` から、macOS は `sysctl` と `ps`・`lsof` から読みます。必要なものは Python 3.9 以上(設定ファイルを読むには 3.11 以上)、zellij 0.46、Claude Code または `agy` です。設定ファイルは `~/.config/workspace-keeper/config.toml` です(無くても動きます)。
 
 ```toml
 default_group = "misc"     # グループ(タブ名の「グループ名:」)の無いタブを入れるグループ
 pane_title_width = 60      # 会話の題名から付けるタブの題名の最大表示幅
 claude_args = ["--dangerously-skip-permissions"]   # wk new で claude に付ける引数
+agy_args = ["--dangerously-skip-permissions"]      # wk new --agy で agy に付ける引数
 
 [marks]                    # 状態マーク(空文字にすると付けない)
 busy = "⏳"

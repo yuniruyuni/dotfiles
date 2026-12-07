@@ -24,6 +24,7 @@ import re
 import shlex
 import shutil
 import signal
+import sqlite3
 import subprocess
 import sys
 import time
@@ -34,6 +35,11 @@ HOME = Path.home()
 CLAUDE_DIR = HOME / ".claude"
 SESSIONS_DIR = CLAUDE_DIR / "sessions"
 PROJECTS_DIR = CLAUDE_DIR / "projects"
+GEMINI_CONFIG_DIR = HOME / ".gemini" / "config"
+AGY_DIR = HOME / ".gemini" / "antigravity-cli"
+AGY_PRESENCE_DIR = AGY_DIR / "presence"
+AGY_CONV_DIR = AGY_DIR / "conversations"
+AGY_SUMMARIES_DB = AGY_DIR / "conversation_summaries.db"
 STATE_DIR = Path(os.environ.get("XDG_STATE_HOME", HOME / ".local/state")) / "workspace-keeper"
 SNAP_DIR = STATE_DIR / "snapshots"
 FALLBACK_ZELLIJ_SESSION = "claude-restored"
@@ -117,6 +123,65 @@ def _env_claude_cmd(claude_args: list[str], tail: list[str]) -> tuple[str, list[
     return "claude", claude_args + tail
 
 
+# ---------------------------------------------------------------- agy 引数の整理
+
+AGY_DROP_FLAGS = {"-c", "--continue", "-p", "--print", "--prompt",
+                  "-i", "--prompt-interactive", "--new-project"}
+AGY_DROP_WITH_VALUE = {"-r", "--resume", "--conversation", "--print-timeout"}
+AGY_VALUE_OPTS = {"--add-dir", "--agent", "--effort", "--input-format", "--json-schema",
+                  "--log-file", "--mode", "--model", "--output-format", "--project", "--settings"}
+AGY_NON_INTERACTIVE_FLAGS = {"-p", "--print", "--prompt"}
+AGY_SUBCOMMANDS = {"acp", "agent", "agents", "changelog", "conversations", "help",
+                   "install", "mcp", "mic-serve", "models", "plugin", "plugins",
+                   "remote-control", "update", "usage"}
+
+
+def clean_agy_args(argv: list[str]) -> tuple[list[str], list[str]]:
+    """agy 起動時の argv[1:] から、resume 時にも引き継ぐ引数と、落とした引数を返す。"""
+    keep: list[str] = []
+    dropped: list[str] = []
+    i = 0
+    n = len(argv)
+
+    def takes_value(j: int) -> bool:
+        return j < n and not argv[j].startswith("-")
+
+    while i < n:
+        a = argv[i]
+        base = a.split("=", 1)[0]
+        has_eq = "=" in a and a.startswith("--")
+        if base in AGY_DROP_FLAGS:
+            dropped.append(a); i += 1
+        elif base in AGY_DROP_WITH_VALUE:
+            if has_eq:
+                dropped.append(a); i += 1
+            elif takes_value(i + 1):
+                dropped += argv[i:i + 2]; i += 2
+            else:
+                dropped.append(a); i += 1
+        elif base in AGY_VALUE_OPTS:
+            if has_eq:
+                keep.append(a); i += 1
+            elif takes_value(i + 1):
+                keep += argv[i:i + 2]; i += 2
+            else:
+                keep.append(a); i += 1
+        elif a.startswith("-"):
+            keep.append(a); i += 1
+        else:
+            dropped.append(a); i += 1
+    return keep, dropped
+
+
+def _env_agent_cmd(agent: str, agent_args: list[str], tail: list[str]) -> tuple[str, list[str]]:
+    """エージェント(claude / agy)の起動コマンドを組み立てる。"""
+    if agent == "agy":
+        if agent_args:
+            return "env", [f"_WK_AGY_ARGS={shlex.join(agent_args)}", "agy"] + agent_args + tail
+        return "agy", agent_args + tail
+    return _env_claude_cmd(agent_args, tail)
+
+
 # ---------------------------------------------------------------- プロセス情報
 #
 # Linux は /proc から読む。Mac は /proc が無いので、引数と環境変数は sysctl(KERN_PROCARGS2)、
@@ -156,9 +221,9 @@ def pid_exists(pid: int) -> bool:
     return True
 
 
-def proc_alive(pid: int, start: str | None) -> bool:
+def proc_alive(pid: int, start: str | None, agent: str | None = None) -> bool:
     """pid が生きていて、start(procStart)が分かるなら同じプロセスであること。
-    Mac では procStart を比べられないので、生きていて claude のプロセスであることで代える。"""
+    Mac では procStart を比べられないので、生きていて対象エージェントのプロセスであることで代える。"""
     if IS_LINUX:
         st = proc_starttime(pid)
         return st is not None and (start is None or st == start)
@@ -167,7 +232,8 @@ def proc_alive(pid: int, start: str | None) -> bool:
     if start is None:
         return True
     argv = proc_cmdline(pid)
-    return any("claude" in x for x in argv[:2])
+    needles = (agent,) if agent else ("claude", "agy")
+    return any(any(n in x for n in needles) for x in argv[:2])
 
 
 def _mac_procargs(pid: int) -> tuple[list[str], dict[str, str]]:
@@ -301,10 +367,11 @@ def transcript_tail_ok(path: Path) -> bool:
 # ---------------------------------------------------------------- zellij
 
 def clean_env() -> dict[str, str]:
-    """このツールが claude/zellij 内から呼ばれても、子に変数を漏らさない。"""
+    """このツールが claude/agy/zellij 内から呼ばれても、子に変数を漏らさない。"""
     keep = {"ZELLIJ_CONFIG_FILE", "ZELLIJ_CONFIG_DIR"}  # 設定の場所はセッションに依らないので残す
     return {k: v for k, v in os.environ.items()
-            if k in keep or not (k.startswith("CLAUDE") or k.startswith("ZELLIJ"))}
+            if k in keep or not (k.startswith("CLAUDE") or k.startswith("ZELLIJ")
+                                 or k.startswith("ANTIGRAVITY"))}
 
 
 def zj(*args: str, session: str | None = None, check: bool = True) -> str:
@@ -338,10 +405,118 @@ def zj_terminal_panes(session: str) -> list[dict]:
     return [p for p in zj_panes(session) if not p.get("is_plugin")]
 
 
+# ---------------------------------------------------------------- agy 状態・検出
+
+def _agy_summary(conv_id: str) -> dict | None:
+    """conversation_summaries.db から会話の title / preview / status を読む。"""
+    if not AGY_SUMMARIES_DB.exists():
+        return None
+    try:
+        con = sqlite3.connect(f"file:{AGY_SUMMARIES_DB}?mode=ro", uri=True, timeout=1.0)
+        try:
+            row = con.execute(
+                "SELECT title, preview, status, not_fully_idle FROM conversation_summaries WHERE conversation_id = ?",
+                (conv_id,),
+            ).fetchone()
+        finally:
+            con.close()
+    except sqlite3.Error:
+        return None
+    if not row:
+        return None
+    return {"title": row[0] or "", "preview": row[1] or "", "status": row[2] or "", "not_fully_idle": bool(row[3])}
+
+
+def _agy_is_busy(summary: dict | None) -> bool:
+    if not summary:
+        return False
+    return summary.get("status") == "CASCADE_RUN_STATUS_RUNNING" or bool(summary.get("not_fully_idle"))
+
+
+def _agy_conv_db_ok(conv_id: str) -> Path | None:
+    """agy の会話 DB が存在し、SQLite ヘッダを持つことを確認する。"""
+    db = AGY_CONV_DIR / f"{conv_id}.db"
+    try:
+        with db.open("rb") as f:
+            if f.read(16) == b"SQLite format 3\x00":
+                return db
+    except OSError:
+        pass
+    return None
+
+
+def _agy_is_interactive(argv: list[str]) -> bool:
+    if not argv:
+        return False
+    exe = os.path.basename(argv[0])
+    if exe != "agy":
+        return False
+    rest = argv[1:]
+    if any(a.split("=", 1)[0] in AGY_NON_INTERACTIVE_FLAGS for a in rest):
+        return False
+    if rest and not rest[0].startswith("-") and rest[0] in AGY_SUBCOMMANDS:
+        return False
+    return True
+
+
+def _agy_live_pid_conv() -> list[tuple[int, str]]:
+    """動いている agy プロセスの (pid, conversation_id) を presence/*.lock のオープン FD から取得する。"""
+    if not AGY_PRESENCE_DIR.is_dir():
+        return []
+    prefix = str(AGY_PRESENCE_DIR.resolve()) + os.sep
+    pairs: dict[int, str] = {}
+    if IS_LINUX:
+        for entry in os.scandir("/proc"):
+            if not entry.name.isdigit():
+                continue
+            pid = int(entry.name)
+            argv = proc_cmdline(pid)
+            if not _agy_is_interactive(argv):
+                continue
+            fd_dir = f"/proc/{pid}/fd"
+            try:
+                for fd in os.scandir(fd_dir):
+                    try:
+                        target = os.readlink(fd.path)
+                    except OSError:
+                        continue
+                    if target.startswith(prefix) and target.endswith(".lock"):
+                        cid = target[len(prefix):-len(".lock")]
+                        if cid and "/" not in cid:
+                            pairs[pid] = cid
+                            break
+            except OSError:
+                continue
+    else:
+        cur_pid: int | None = None
+        for line in _run("lsof", "-Fn", "+D", str(AGY_PRESENCE_DIR)).splitlines():
+            if line.startswith("p") and line[1:].isdigit():
+                cur_pid = int(line[1:])
+            elif line.startswith("n") and cur_pid is not None:
+                target = line[1:]
+                if target.startswith(prefix) and target.endswith(".lock"):
+                    cid = target[len(prefix):-len(".lock")]
+                    if cid and "/" not in cid and _agy_is_interactive(proc_cmdline(cur_pid)):
+                        pairs[cur_pid] = cid
+    return sorted(pairs.items())
+
+
+def _zellij_info_for_env(env: dict[str, str], pane_cache: dict[str, list[dict]]) -> dict | None:
+    zname, zpane = env.get("ZELLIJ_SESSION_NAME"), env.get("ZELLIJ_PANE_ID")
+    if zname and zpane is not None and zpane.isdigit():
+        if zname not in pane_cache:
+            pane_cache[zname] = zj_terminal_panes(zname)
+        pinfo = next((p for p in pane_cache[zname] if p.get("id") == int(zpane)), {})
+        return {"session": zname, "pane_id": int(zpane),
+                "tab_position": pinfo.get("tab_position"), "tab_name": pinfo.get("tab_name"),
+                "title": pinfo.get("title")}
+    return None
+
+
 # ---------------------------------------------------------------- セッション検出
 
 def discover() -> list[dict]:
-    """動いている interactive な claude セッションの一覧。"""
+    """動いている interactive な claude / agy セッションの一覧。"""
     found = []
     pane_cache: dict[str, list[dict]] = {}
     for f in sorted(SESSIONS_DIR.glob("*.json")):
@@ -352,7 +527,7 @@ def discover() -> list[dict]:
         pid = d.get("pid")
         if not isinstance(pid, int) or d.get("kind", "interactive") != "interactive":
             continue
-        if not proc_alive(pid, d.get("procStart")):
+        if not proc_alive(pid, d.get("procStart"), "claude"):
             continue  # 古いファイル / pid 再利用
         argv = proc_cmdline(pid)
         keep, dropped = clean_claude_args(argv[1:])
@@ -364,16 +539,8 @@ def discover() -> list[dict]:
             saved = env.get("_WK_CLAUDE_ARGS", "")
             if saved:
                 keep, _ = clean_claude_args(shlex.split(saved))
-        z = None
-        zname, zpane = env.get("ZELLIJ_SESSION_NAME"), env.get("ZELLIJ_PANE_ID")
-        if zname and zpane is not None and zpane.isdigit():
-            if zname not in pane_cache:
-                pane_cache[zname] = zj_terminal_panes(zname)
-            pinfo = next((p for p in pane_cache[zname] if p.get("id") == int(zpane)), {})
-            z = {"session": zname, "pane_id": int(zpane),
-                 "tab_position": pinfo.get("tab_position"), "tab_name": pinfo.get("tab_name"),
-                 "title": pinfo.get("title")}
         found.append({
+            "agent": "claude",
             "session_id": d["sessionId"],
             "name": d.get("name"),
             "cwd": d.get("cwd") or proc_cwd(pid),
@@ -382,7 +549,29 @@ def discover() -> list[dict]:
             "status_at_save": d.get("status"),
             "args": keep,
             "dropped_args": dropped,
-            "zellij": z,
+            "zellij": _zellij_info_for_env(env, pane_cache),
+        })
+    for pid, cid in _agy_live_pid_conv():
+        argv = proc_cmdline(pid)
+        keep, dropped = clean_agy_args(argv[1:])
+        env = proc_environ(pid)
+        if not keep:
+            saved = env.get("_WK_AGY_ARGS", "")
+            if saved:
+                keep, _ = clean_agy_args(shlex.split(saved))
+        summary = _agy_summary(cid)
+        title = (summary.get("title") or summary.get("preview")) if summary else None
+        found.append({
+            "agent": "agy",
+            "session_id": cid,
+            "name": title or None,
+            "cwd": proc_cwd(pid),
+            "pid": pid,
+            "proc_start": proc_starttime(pid),
+            "status_at_save": "busy" if _agy_is_busy(summary) else "idle",
+            "args": keep,
+            "dropped_args": dropped,
+            "zellij": _zellij_info_for_env(env, pane_cache),
         })
     return found
 
@@ -398,7 +587,11 @@ def session_files() -> list[dict]:
     return out
 
 
-def session_status(pid: int) -> str | None:
+def session_status(pid: int, session_id: str | None = None, agent: str = "claude") -> str | None:
+    if agent == "agy":
+        if not session_id:
+            return None
+        return "busy" if _agy_is_busy(_agy_summary(session_id)) else "idle"
     try:
         return json.loads((SESSIONS_DIR / f"{pid}.json").read_text()).get("status")
     except (OSError, ValueError):
@@ -446,6 +639,8 @@ def print_table(sessions: list[dict], self_pid: int | None = None,
         z = s.get("zellij") or {}
         where = f"{z['session']}#tab{z.get('tab_position')}" if z else "(no zellij)"
         flags = []
+        if (s.get("agent") or "claude") == "agy":
+            flags.append("[agy]")
         if s.get("pid") == self_pid:
             flags.append("self")
         if s.get("status_at_save") == "busy":
@@ -474,27 +669,37 @@ def find_self_pid(sessions: list[dict]) -> int | None:
 
 def stop_one(s: dict, term_timeout: float = 10.0) -> None:
     """SIGTERM → (timeout) → SIGKILL。結果を s に書き込む。"""
+    agent = s.get("agent") or "claude"
     pid, start = s["pid"], s["proc_start"]
-    if proc_alive(pid, start):
+    if proc_alive(pid, start, agent):
         try:
             os.kill(pid, signal.SIGTERM)
         except ProcessLookupError:
             pass
         deadline = time.time() + term_timeout
-        while time.time() < deadline and proc_alive(pid, start):
+        while time.time() < deadline and proc_alive(pid, start, agent):
             time.sleep(0.2)
-        if proc_alive(pid, start):
+        if proc_alive(pid, start, agent):
             s["killed"] = True
             try:
                 os.kill(pid, signal.SIGKILL)
             except ProcessLookupError:
                 pass
             deadline = time.time() + 5
-            while time.time() < deadline and proc_alive(pid, start):
+            while time.time() < deadline and proc_alive(pid, start, agent):
                 time.sleep(0.2)
-    if proc_alive(pid, start):
+    if proc_alive(pid, start, agent):
         s["stopped"] = False
         s["error"] = "process did not exit"
+        return
+    if agent == "agy":
+        db = _agy_conv_db_ok(s["session_id"])
+        s["transcript"] = str(db) if db else None
+        if db is None:
+            s["stopped"] = False
+            s["error"] = "agy conversation db not found or invalid (resume impossible)"
+        else:
+            s["stopped"] = True
         return
     tr = find_transcript(s["session_id"])
     s["transcript"] = str(tr) if tr else None
@@ -590,7 +795,7 @@ def cmd_save(a) -> int:
     if a.zellij_session:
         sessions = [s for s in sessions if (s.get("zellij") or {}).get("session") == a.zellij_session]
     if not sessions and not a.zellij_session:
-        print("no running claude sessions")
+        print("no running claude/agy sessions")
         return 0
     self_pid = find_self_pid(sessions)
     print(f"{len(sessions)} session(s):")
@@ -603,7 +808,7 @@ def cmd_save(a) -> int:
         deadline = time.time() + a.timeout
         while True:
             busy = [s for s in sessions if s["pid"] != self_pid
-                    and session_status(s["pid"]) == "busy"]
+                    and session_status(s["pid"], s["session_id"], s.get("agent") or "claude") == "busy"]
             if not busy:
                 break
             if time.time() > deadline:
@@ -792,38 +997,43 @@ def pane_width() -> int:
 _title_cache: dict[str, str | None] = {}
 
 
-def conversation_title(session_id: str) -> str | None:
-    """transcript の最後の custom-title(/rename)か ai-title。"""
+def conversation_title(session_id: str, agent: str | None = None) -> str | None:
+    """会話のタイトル。claude は transcript の custom-title/ai-title、agy は conversation_summaries.db。"""
     if session_id in _title_cache:
         return _title_cache[session_id]
     title = None
-    tr = find_transcript(session_id)
-    if tr:
-        try:
-            with tr.open("rb") as f:
-                f.seek(0, os.SEEK_END)
-                pos = f.tell()
-                buf = b""
-                while pos > 0 and title is None:
-                    step = min(256 * 1024, pos)
-                    pos -= step
-                    f.seek(pos)
-                    buf = f.read(step) + buf
-                    for line in reversed(buf.splitlines()[1 if pos > 0 else 0:]):
-                        if b'"custom-title"' not in line and b'"ai-title"' not in line:
-                            continue
-                        try:
-                            d = json.loads(line)
-                        except ValueError:
-                            continue
-                        t = d.get("customTitle") or d.get("aiTitle") or d.get("title")
-                        if d.get("type") in ("custom-title", "ai-title") and t:
-                            title = t
-                            break
-                    if pos > 0:
-                        buf = buf.split(b"\n", 1)[0]  # 途中で切れた先頭行だけ持ち越す
-        except OSError:
-            pass
+    if agent != "agy":
+        tr = find_transcript(session_id)
+        if tr:
+            try:
+                with tr.open("rb") as f:
+                    f.seek(0, os.SEEK_END)
+                    pos = f.tell()
+                    buf = b""
+                    while pos > 0 and title is None:
+                        step = min(256 * 1024, pos)
+                        pos -= step
+                        f.seek(pos)
+                        buf = f.read(step) + buf
+                        for line in reversed(buf.splitlines()[1 if pos > 0 else 0:]):
+                            if b'"custom-title"' not in line and b'"ai-title"' not in line:
+                                continue
+                            try:
+                                d = json.loads(line)
+                            except ValueError:
+                                continue
+                            t = d.get("customTitle") or d.get("aiTitle") or d.get("title")
+                            if d.get("type") in ("custom-title", "ai-title") and t:
+                                title = t
+                                break
+                        if pos > 0:
+                            buf = buf.split(b"\n", 1)[0]  # 途中で切れた先頭行だけ持ち越す
+            except OSError:
+                pass
+    if title is None and agent != "claude":
+        summary = _agy_summary(session_id)
+        if summary:
+            title = summary.get("title") or summary.get("preview") or None
     _title_cache[session_id] = title
     return title
 
@@ -859,11 +1069,12 @@ def truncate(s: str, width: int | None = None) -> str:
 
 
 def clean_title(title: str | None) -> str | None:
-    """claude がターミナルに出す会話タイトル(先頭のスピナー等を除く)。無ければ None。"""
+    """claude / agy がターミナルに出す会話タイトル(先頭のスピナー等を除く)。無ければ None。"""
     if not title:
         return None
     t = re.sub(r"^[^\w]+", "", title).strip()
-    if not t or (t.lower().startswith("claude ") and "--" in t) or t in ("Claude Code", "claude"):
+    if (not t or (t.lower().startswith(("claude ", "agy ")) and "--" in t)
+            or t in ("Claude Code", "claude", "agy", "Antigravity")):
         return None
     return t
 
@@ -971,7 +1182,8 @@ def tab_kdl(it: dict, focus: bool = False) -> str:
                 f"            args \"attach\" {kdl_str(it['fork_id'])}\n"
                 f"        }}\n"
                 f"    }}")
-    cmd, cmd_args = _env_claude_cmd(it["args"], ["--resume", it["session_id"]])
+    agent = it.get("agent") or "claude"
+    cmd, cmd_args = _env_agent_cmd(agent, it["args"], ["--resume", it["session_id"]])
     args = " ".join(kdl_str(x) for x in cmd_args)
     return (head + f"        pane command={kdl_str(cmd)} {{\n"
             f"            args {args}\n"
@@ -1016,13 +1228,14 @@ def group_of(s: dict, snap_sessions: list[dict]) -> str:
 
 def restore_title(s: dict) -> tuple[str, bool]:
     """復元するタブの題名と、それが自分で付けたものかどうか。
-    自分で付けた題名 > 会話の題名 > claude のセッション名。"""
+    自分で付けた題名 > 会話の題名 > セッション名。"""
+    agent = s.get("agent") or "claude"
     z = s.get("zellij") or {}
     g = parse_tab(z.get("tab_name"))[0]
     t = tab_title(z.get("tab_name"))
-    if g and t and t not in load_auto_names() and t != "claude" and t != os.path.basename(s["cwd"].rstrip("/")):
+    if g and t and t not in load_auto_names() and t not in ("claude", "agy") and t != os.path.basename(s["cwd"].rstrip("/")):
         return t, True
-    return (conversation_title(s["session_id"]) or clean_title(strip_mark(z.get("title")))
+    return (conversation_title(s["session_id"], agent) or clean_title(strip_mark(z.get("title")))
             or s.get("name") or s["session_id"][:8]), False
 
 
@@ -1119,8 +1332,10 @@ def discover_raw_ids() -> set[str]:
             d = json.loads(f.read_text())
         except (OSError, ValueError):
             continue
-        if isinstance(d.get("pid"), int) and proc_alive(d["pid"], d.get("procStart")):
+        if isinstance(d.get("pid"), int) and proc_alive(d["pid"], d.get("procStart"), "claude"):
             ids.add(d.get("sessionId"))
+    for _, cid in _agy_live_pid_conv():
+        ids.add(cid)
     return ids
 
 
@@ -1194,8 +1409,13 @@ def cmd_restore(a) -> int:
     if a.dry_run:
         print(f"zellij session '{zname}':")
         for it in items:
-            run = ("claude " + " ".join(it["args"] + ["--resume", it["session_id"]])) if it["kind"] == "claude" \
-                else f"claude attach {it['fork_id']}" if it["kind"] == "fork" else "(shell)"
+            if it["kind"] == "claude":
+                ag = it.get("agent") or "claude"
+                run = f"{ag} " + " ".join(it["args"] + ["--resume", it["session_id"]])
+            elif it["kind"] == "fork":
+                run = f"claude attach {it['fork_id']}"
+            else:
+                run = "(shell)"
             print(f"  tab '{it['restore_tab_name']}': cd {it['cwd']} && {run}")
         return 0
 
@@ -1217,7 +1437,8 @@ def cmd_restore(a) -> int:
         # 既存セッションに足す: 1 つずつ新しいタブで開き、そのグループの末尾へ動かす
         for it in items:
             if it["kind"] == "claude":
-                c, ca = _env_claude_cmd(it["args"], ["--resume", it["session_id"]])
+                ag = it.get("agent") or "claude"
+                c, ca = _env_agent_cmd(ag, it["args"], ["--resume", it["session_id"]])
                 cmd = ["--", c] + ca
             elif it["kind"] == "fork":
                 cmd = ["--", "claude", "attach", it["fork_id"]]
@@ -1359,11 +1580,11 @@ def refresh_tabs(targets: list[str], pane_id: int | None = None, overwrite_custo
                     sess = by_pane[(zname, pnl["id"])]
                     oldp = pnl.get("title") or ""
                     curp = strip_mark(oldp) or ""
-                    t = conversation_title(sess["session_id"]) or clean_title(curp) or sess.get("name") \
+                    t = conversation_title(sess["session_id"], sess.get("agent")) or clean_title(curp) or sess.get("name") \
                         or sess["session_id"][:8]
                     base = truncate(t, pane_width())
                     ours = (not curp or curp in auto or curp == base or clean_title(curp) == t
-                            or (curp.lower().startswith("claude ") and "--" in curp))
+                            or (curp.lower().startswith(("claude ", "agy ")) and "--" in curp))
                     if not ours and not overwrite_custom:
                         base = curp
                     else:
@@ -1383,18 +1604,19 @@ def refresh_tabs(targets: list[str], pane_id: int | None = None, overwrite_custo
                         zj("action", "rename-tab-by-id", str(tab_id), new, session=zname, check=False)
                 continue
             first = by_pane[(zname, cps[0]["id"])]
+            ag = first.get("agent") or "claude"
             g = parse_tab(old)[0]
             cur = tab_title(old)
             depth = tab_depth(old)
             group = g or default_group()
             basename = os.path.basename(first["cwd"].rstrip("/"))
-            custom = (cur and cur not in auto and cur not in ("claude", basename)
+            custom = (cur and cur not in auto and cur not in ("claude", "agy", basename)
                       and not GENERIC_TAB.match(cur) and not (g is None and cur in group_names()))
             if custom and not overwrite_custom:
                 title = cur
             else:
-                t = conversation_title(first["session_id"]) or clean_title(strip_mark(cps[0].get("title")))
-                title = truncate(t, width or pane_width()) if t else (cur or "claude")
+                t = conversation_title(first["session_id"], ag) or clean_title(strip_mark(cps[0].get("title")))
+                title = truncate(t, width or pane_width()) if t else (cur or ag)
                 new_auto.add(title)
             new = make_tab(group, st, title, depth)
             if new != old:
@@ -1482,14 +1704,15 @@ def hook_log(msg: str) -> None:
 
 
 def cmd_hook(a) -> int:
-    """Claude Code の hook から呼ばれ、状態を記録してタブ名を更新する。失敗しても 0 で返る。"""
+    """Claude Code / agy の hook から呼ばれ、状態を記録してタブ名を更新する。失敗しても 0 で返る。"""
     try:
         data = json.loads(sys.stdin.read() or "{}")
     except ValueError:
         return 0
+    is_agy = "hookEventName" in data or "conversationId" in data
     try:
-        ev = data.get("hook_event_name") or ""
-        sid = data.get("session_id") or ""
+        ev = data.get("hookEventName") or data.get("hook_event_name") or ""
+        sid = data.get("conversationId") or data.get("session_id") or ""
         if not sid:
             return 0
         if ev == "Notification":
@@ -1499,18 +1722,22 @@ def cmd_hook(a) -> int:
             if "idle" in nt or "waiting for your input" in msg:
                 return 0  # 応答が終わって 60 秒放置した通知: 「完了」のままにする
             new = "attention"
-        elif ev in ("UserPromptSubmit", "PreToolUse", "PostToolUse"):
+        elif ev in ("UserPromptSubmit", "PreInvocation", "PreToolUse", "PostToolUse"):
             new = "busy"
         elif ev == "Stop":
             new = "done"
         elif ev == "SessionStart":
-            # fork などで裏のセッション(bg)が起動したときに呼ばれるかを調べるための記録
-            kind = next((d.get("kind") for d in session_files() if d.get("sessionId") == sid), None)
-            hook_log(f"SessionStart source={data.get('source')} kind={kind} session={sid[:8]} "
-                     f"zellij={os.environ.get('ZELLIJ_SESSION_NAME') or '-'} cwd={data.get('cwd')}")
-            if data.get("source") == "fork" and kind == "bg":
-                # /fork で裏のセッションができた: fork 元のいる zellij セッションに、元のタブの子として開く
-                open_fork_tab(sid, os.environ.get("ZELLIJ_SESSION_NAME"))
+            if is_agy:
+                hook_log(f"SessionStart agent=agy session={sid[:8]} "
+                         f"zellij={os.environ.get('ZELLIJ_SESSION_NAME') or '-'} cwd={data.get('cwd')}")
+            else:
+                # fork などで裏のセッション(bg)が起動したときに呼ばれるかを調べるための記録
+                kind = next((d.get("kind") for d in session_files() if d.get("sessionId") == sid), None)
+                hook_log(f"SessionStart source={data.get('source')} kind={kind} session={sid[:8]} "
+                         f"zellij={os.environ.get('ZELLIJ_SESSION_NAME') or '-'} cwd={data.get('cwd')}")
+                if data.get("source") == "fork" and kind == "bg":
+                    # /fork で裏のセッションができた: fork 元のいる zellij セッションに、元のタブの子として開く
+                    open_fork_tab(sid, os.environ.get("ZELLIJ_SESSION_NAME"))
             new = ""
         elif ev == "SessionEnd":
             set_status(sid, "")
@@ -1521,20 +1748,30 @@ def cmd_hook(a) -> int:
             return 0  # 変化なし(PostToolUse などで頻繁に来る)
         set_status(sid, new)
         zsess = os.environ.get("ZELLIJ_SESSION_NAME")
-        if zsess:
+        if is_agy:
+            # agy の hook は同期実行なので、タブ更新は裏プロセスへ逃がしてエージェントを待たせない
+            cmd = [sys.executable, str(Path(__file__).resolve()), "rename-tabs", "-q"]
+            if zsess:
+                cmd += ["-z", zsess]
+            subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                             stderr=subprocess.DEVNULL, start_new_session=True)
+        elif zsess:
             refresh_tabs([zsess], quiet=True)
         else:
             # fork などの裏のセッションは zellij の外で動いている。それを attach しているタブを探して更新する
             refresh_tabs([n for n, st in zj_sessions().items() if st == "active"], quiet=True)
     except Exception as e:  # noqa: BLE001
         hook_log(f"error {e!r}")
+    finally:
+        if is_agy:
+            print("{}")
     return 0
 
 
 # ---------------------------------------------------------------- new
 
 def cmd_new(a) -> int:
-    """今のグループ(-g で指定も可)の末尾に、claude を開いた新しいタブを作る。"""
+    """今のグループ(-g で指定も可)の末尾に、claude / agy を開いた新しいタブを作る。"""
     zname = os.environ.get("ZELLIJ_SESSION_NAME") if os.environ.get("ZELLIJ") else None
     if not zname:
         sys.exit("zellij の中で実行してください")
@@ -1548,10 +1785,12 @@ def cmd_new(a) -> int:
         tab = next((p.get("tab_name") for p in zj_panes(zname)
                     if not p.get("is_plugin") and str(p.get("id")) == me), None)
         group = parse_tab(tab)[0] or default_group()
+    agent = "agy" if a.agy else "claude"
     extra = a.claude_args[1:] if a.claude_args[:1] == ["--"] else a.claude_args
-    args = list(load_config().get("claude_args") or ["--dangerously-skip-permissions"]) + extra
-    cmd, cmd_args = _env_claude_cmd(args, [])
-    out = zj("action", "new-tab", "-n", make_tab(group, "", "claude"), "-c", cwd,
+    cfg_key = "agy_args" if agent == "agy" else "claude_args"
+    args = list(load_config().get(cfg_key) or ["--dangerously-skip-permissions"]) + extra
+    cmd, cmd_args = _env_agent_cmd(agent, args, [])
+    out = zj("action", "new-tab", "-n", make_tab(group, "", agent), "-c", cwd,
              "--", cmd, *cmd_args, session=zname)
     tid = out.strip().splitlines()[-1] if out.strip() else ""
     if tid.isdigit():
@@ -1672,8 +1911,43 @@ def open_fork_tab(session_id: str, zname: str | None) -> None:
 HOOK_EVENTS = ["UserPromptSubmit", "PostToolUse", "Stop", "Notification", "SessionStart", "SessionEnd"]
 
 
+def _install_agy_hooks(want: str, dry_run: bool) -> None:
+    """~/.gemini/config/hooks.json に agy 用の状態マーク hook を足す。"""
+    hooks_file = GEMINI_CONFIG_DIR / "hooks.json"
+    try:
+        data = json.loads(hooks_file.read_text()) if hooks_file.exists() else {}
+    except ValueError:
+        sys.exit(f"{hooks_file} が JSON として読めません。手で直してから実行してください")
+    if not isinstance(data, dict):
+        sys.exit(f"{hooks_file} のトップレベルが JSON オブジェクトではありません")
+    handler = {"type": "command", "command": want, "timeout": 10}
+    desired = {
+        "SessionStart": [dict(handler)],
+        "PreInvocation": [dict(handler)],
+        "PostToolUse": [{"matcher": "*", "hooks": [dict(handler)]}],
+        "Stop": [dict(handler)],
+    }
+    if data.get("workspace-keeper") == desired:
+        print(f"{hooks_file}: hooks already installed")
+        return
+    if dry_run:
+        print(f"{hooks_file}: would update workspace-keeper -> {want}")
+        return
+    hooks_file.parent.mkdir(parents=True, exist_ok=True)
+    if hooks_file.exists():
+        backup = hooks_file.with_suffix(".json.pre-wk")
+        if not backup.exists():
+            backup.write_text(hooks_file.read_text())
+    data["workspace-keeper"] = desired
+    tmp = hooks_file.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n")
+    os.replace(tmp, hooks_file)
+    print(f"{hooks_file}: updated workspace-keeper -> {want}")
+
+
 def cmd_install_hooks(a) -> int:
-    """~/.claude/settings.json に、状態マーク用の hook(wk hook)を足す。何度実行しても同じ結果になる。
+    """~/.claude/settings.json と ~/.gemini/config/hooks.json に、状態マーク用の hook(wk hook)を足す。
+    何度実行しても同じ結果になる。
 
     ほかの hook や設定はそのまま残す。旧名(cc-resurrect hook)の hook は wk に置き換える。"""
     settings = CLAUDE_DIR / "settings.json"
@@ -1720,19 +1994,20 @@ def cmd_install_hooks(a) -> int:
             changed.append(ev)
     if not changed:
         print(f"{settings}: hooks already installed")
-        return 0
-    if a.dry_run:
+    elif a.dry_run:
         print(f"{settings}: would update {sorted(set(changed))}")
-        return 0
-    settings.parent.mkdir(parents=True, exist_ok=True)
-    if settings.exists():
-        backup = settings.with_suffix(".json.pre-wk")
-        if not backup.exists():
-            backup.write_text(settings.read_text())
-    tmp = settings.with_suffix(".json.tmp")
-    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n")
-    os.replace(tmp, settings)
-    print(f"{settings}: updated {sorted(set(changed))} -> {want}")
+    else:
+        settings.parent.mkdir(parents=True, exist_ok=True)
+        if settings.exists():
+            backup = settings.with_suffix(".json.pre-wk")
+            if not backup.exists():
+                backup.write_text(settings.read_text())
+        tmp = settings.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n")
+        os.replace(tmp, settings)
+        print(f"{settings}: updated {sorted(set(changed))} -> {want}")
+    if GEMINI_CONFIG_DIR.exists() or AGY_DIR.exists() or shutil.which("agy"):
+        _install_agy_hooks(want, a.dry_run)
     return 0
 
 
@@ -1753,8 +2028,10 @@ def cmd_adopt(a) -> int:
         return 0
 
     def label(s: dict) -> str:
-        t = conversation_title(s["session_id"]) or s.get("name") or ""
-        return f"{s['session_id'][:8]}  pid {s['pid']}  {s['cwd']}  {t}"
+        ag = s.get("agent") or "claude"
+        tag = f"[{ag}] " if ag != "claude" else ""
+        t = conversation_title(s["session_id"], ag) or s.get("name") or ""
+        return f"{s['session_id'][:8]}  pid {s['pid']}  {tag}{s['cwd']}  {t}"
 
     if a.ids:
         chosen = [s for s in outside
@@ -1798,7 +2075,7 @@ def cmd_adopt(a) -> int:
     if not a.force:
         deadline = time.time() + a.timeout
         while True:
-            busy = [s for s in chosen if session_status(s["pid"]) == "busy"]
+            busy = [s for s in chosen if session_status(s["pid"], s["session_id"], s.get("agent") or "claude") == "busy"]
             if not busy:
                 break
             if time.time() > deadline:
@@ -1868,10 +2145,11 @@ def main() -> int:
     p.add_argument("-q", "--quiet", action="store_true")
     p.set_defaults(func=cmd_rename_tabs)
 
-    p = sub.add_parser("new", help="open a new claude tab at the end of the current group")
+    p = sub.add_parser("new", help="open a new claude/agy tab at the end of the current group")
     p.add_argument("dir", nargs="?", help="working directory (default: current directory)")
     p.add_argument("-g", "--group", help="group name; default: the group of the current tab")
-    p.add_argument("claude_args", nargs=argparse.REMAINDER, help="extra args for claude (after --)")
+    p.add_argument("--agy", action="store_true", help="launch agy instead of claude")
+    p.add_argument("claude_args", nargs=argparse.REMAINDER, help="extra args for claude/agy (after --)")
     p.set_defaults(func=cmd_new)
 
     p = sub.add_parser("adopt", help="move claude sessions running outside zellij into zellij tabs")
