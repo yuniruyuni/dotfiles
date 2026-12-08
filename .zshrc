@@ -142,6 +142,7 @@ alias vtuber="task list --label=VTuber"
 alias doing="task doing"
 alias closed="task closed"
 alias xa="eza -lha --git --sort type"
+alias za="zellij attach"
 
 # ------------------------- key binding
 
