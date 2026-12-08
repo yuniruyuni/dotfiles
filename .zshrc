@@ -172,7 +172,9 @@ case ${OSTYPE} in
   darwin*|linux*)
     if [ -f $HOME/.local/bin/mise ]; then
       eval "$($HOME/.local/bin/mise activate zsh)"
-      eval "$($HOME/.local/bin/mise activate --shims)"
+      # `mise activate --shims` の出力はこの 2 行だけなので、起動のたびに mise を呼ばずに直接書く(約 0.15 秒の節約)
+      export PATH="$HOME/.local/bin:$PATH"
+      export PATH="${MISE_DATA_DIR:-${XDG_DATA_HOME:-$HOME/.local/share}/mise}/shims:$PATH"
     fi
     ;;
 esac
