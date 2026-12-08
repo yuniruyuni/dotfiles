@@ -1,29 +1,38 @@
 //! tab-groups: zellij のタブを「グループ:題名」の名前でまとめて表示する。
 //!
-//! 同じ wasm を設定の `mode` で 3 通りに使う。
-//! - `groups`: 画面下の 1 行。zellij 標準の compact-bar と同じ見た目と動きで、
-//!   タブの代わりにグループを並べる。
+//! `ZellijSharedPlugin` としてセッション全体で 1 インスタンスだけ動き、各ペインはスロットとして描画する。
+//! 設定の `mode` でスロットの役割を 4 通りに使い分ける。
+//! - `groups`: 画面下のバー。zellij 標準の compact-bar と同じ見た目と動きで、タブの代わりにグループを並べる。
 //! - `tabs`:   左の縦長の領域。今のグループのタブだけを上下に並べる。
-//! - `title`:  作業領域の上の 1 行。今のタブの題名を省略せずに出す(サイドバーに収まらない分の補い)。
-//! - `nav`:    `load_plugins` で裏に常駐させ、キー(MessagePlugin)を受けて移動・名前の変更をする。
-//!   (タブの作成は tab-groups-new が行う。プラグインは複数インスタンスで動きうるため。)
-//!   `groups` / `tabs` はタブごとに 1 つずつ置かれるので、キーを受けるのはこれだけにする。
+//! - `title`:  作業領域の上の行。今のタブの題名を省略せずに出す(サイドバーに収まらない分の補い)。
+//! - `nav`:    `load_plugins` で裏に置く設定スロット(`command_tab` などの設定を受け取り、タブが 0 個の間もインスタンスを保つ)。
 //!
 //! タブ名の `:` より前がグループ名。`:` が無いタブは `default_group` に入れる。
 //! 題名の先頭に状態マーク(busy / attention / done)があれば、グループにも集約して出す。
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 use zellij_tile::prelude::actions::Action;
 use zellij_tile::prelude::*;
 
-#[derive(Default, PartialEq, Clone, Copy)]
+#[derive(Default, PartialEq, Eq, Clone, Copy)]
 enum Mode {
     #[default]
     Groups,
     Tabs,
     Title,
     Nav,
+}
+
+impl Mode {
+    fn from_cfg(cfg: &BTreeMap<String, String>) -> Self {
+        match cfg.get("mode").map(String::as_str) {
+            Some("tabs") => Mode::Tabs,
+            Some("title") => Mode::Title,
+            Some("nav") => Mode::Nav,
+            _ => Mode::Groups,
+        }
+    }
 }
 
 /// 下のバーの、クリックやホバーの対象になる範囲
@@ -33,19 +42,9 @@ enum Region {
     Group(String),
 }
 
+/// スロット × クライアントごとの描画当たり判定とホバー状態
 #[derive(Default)]
-struct State {
-    mode: Mode,
-    sep: char,
-    default_group: String,
-    /// (マーク, 優先度)。優先度が高いものほど、グループに集約したときに勝つ。
-    marks: Vec<(String, u8)>,
-    tabs: Vec<TabInfo>,
-    mode_info: Option<ModeInfo>,
-    /// 裏で常駐している nav のプラグイン ID(load_plugins で読み込まれ、画面には出ない)
-    nav_id: Option<u32>,
-    /// nav: グループごとに最後に見ていたタブの tab_id
-    last_in_group: BTreeMap<String, usize>,
+struct SlotClientUi {
     /// groups: 描画した範囲 (開始列, 終了列, 対象)
     regions: Vec<(usize, usize, Region)>,
     /// tabs: 描画した行と、そのタブの position
@@ -53,42 +52,88 @@ struct State {
     /// マウスが乗っているもの(groups は Region、tabs はタブの position)
     hover_region: Option<Region>,
     hover_tab: Option<usize>,
-    permitted: bool,
-    /// nav のキーを自分のプラグイン ID 宛てに差し替えたか
-    keys_bound: bool,
-    /// nav: クライアントごとの、直前に見ていた(新しいタブの印が付いていない)タブのグループ。
-    /// nav: タブの position ごとの、ターミナルのペイン ID(新しいタブの cwd を調べるのに使う)
-    terminal_panes: BTreeMap<usize, u32>,
-    /// nav: 新しいタブを開くキーと、そのタブで動かすコマンド(設定の `command_tab`。「キー=コマンド」を ; 区切り)
-    command_keys: Vec<(String, String)>,
-    /// nav: シェルのペインをコマンドのペインに置き換える予定の新しいタブ (tab_id, コマンド, cwd, 作る前からあったペイン)
-    pending_commands: Vec<(usize, String, Option<String>, std::collections::BTreeSet<u32>)>,
+}
+
+/// レイアウト上の各ペイン(スロット)の設定と境界状態
+struct SlotState {
+    mode: Mode,
+    /// groups: 画面下に置くとき true。線を上の行に、バーを下の行に描く(設定の `position "bottom"`)
+    bottom: bool,
+    /// tabs: 縦線を `├` にする行(題名の下の横線と同じ高さ)。
+    /// groups: 下の横線を `┴` / `┬` にする桁(サイドバーの縦線と同じ位置)。どちらも設定の `junction`
+    junction: Option<usize>,
     /// tabs: zellij が右端に境界線の桁を取っているとき true(そのときは自分では縦線を描かない)
     zellij_edge: bool,
     /// title: zellij が下端に境界線の行を取っているとき true(そのときは自分では横線を描かない)
     zellij_bottom: bool,
-    /// groups: 画面下に置くとき true。線を上の行に、バーを下の行に描く(設定の `position "bottom"`)
-    bottom: bool,
-    /// tabs: 縦線を `├` にする行(題名の下の横線と同じ高さ)。
-    /// groups: 下の横線を `┬` にする桁(サイドバーの縦線と同じ位置)。どちらも設定の `junction`
-    junction: Option<usize>,
+    ui: BTreeMap<ClientId, SlotClientUi>,
 }
 
-register_plugin!(State);
+/// クライアントごとの表示状態(active なタブやモード、グループごとの最後に見ていたタブ)
+#[derive(Default)]
+struct ClientState {
+    tabs: Vec<TabInfo>,
+    mode_info: Option<ModeInfo>,
+    /// グループごとに最後に見ていたタブの tab_id
+    last_in_group: BTreeMap<String, usize>,
+}
+
+struct State {
+    sep: char,
+    default_group: String,
+    /// (マーク, 優先度)。優先度が高いものほど、グループに集約したときに勝つ。
+    marks: Vec<(String, u8)>,
+    /// 新しいタブを開くキーと、そのタブで動かすコマンド(設定の `command_tab`。「キー=コマンド」を ; 区切り)
+    command_keys: Vec<(String, String)>,
+    slots: BTreeMap<SlotId, SlotState>,
+    clients: BTreeMap<ClientId, ClientState>,
+    /// キーを自分のインスタンス ID 宛て(MessagePluginId)に差し替え済みのクライアント
+    bound_clients: BTreeSet<ClientId>,
+    /// 最新のタブ一覧・モード情報(新規接続クライアントの初期値や Tab #N の名前付けに使う)
+    latest_tabs: Vec<TabInfo>,
+    latest_mode_info: Option<ModeInfo>,
+    /// タブの position ごとの、ターミナルのペイン ID(新しいタブの cwd を調べるのに使う)
+    terminal_panes: BTreeMap<usize, u32>,
+    /// シェルのペインをコマンドのペインに置き換える予定の新しいタブ (tab_id, コマンド, cwd, 作る前からあったペイン)
+    pending_commands: Vec<(usize, String, Option<String>, BTreeSet<u32>)>,
+    permitted: bool,
+}
+
+impl Default for State {
+    fn default() -> Self {
+        Self {
+            sep: ':',
+            default_group: "misc".into(),
+            marks: vec![("🔔".into(), 3), ("✅".into(), 2), ("⏳".into(), 1)],
+            command_keys: Vec::new(),
+            slots: BTreeMap::new(),
+            clients: BTreeMap::new(),
+            bound_clients: BTreeSet::new(),
+            latest_tabs: Vec::new(),
+            latest_mode_info: None,
+            terminal_panes: BTreeMap::new(),
+            pending_commands: Vec::new(),
+            permitted: false,
+        }
+    }
+}
+
+register_shared_plugin!(State);
 
 const PERMISSIONS: &[PermissionType] = &[
     PermissionType::ReadApplicationState,
     PermissionType::ChangeApplicationState,
     PermissionType::MessageAndLaunchOtherPlugins,
     PermissionType::RunActionsAsUser,
-    // nav のキーを自分のプラグイン ID 宛てに差し替える(reconfigure)ため。
+    // キーを自分のインスタンス ID 宛てに差し替える(reconfigure)ため。
     // 権限は install.sh が permissions.kdl に書く。足りないと全部の権限が許可待ちのまま止まるので、
     // 権限を増やしたら install.sh も合わせる
     PermissionType::Reconfigure,
     // command_tab のタブで、シェルをコマンドのペインに置き換えるためと、名前を変える入力欄(tab-groups-rename)を開くため
     PermissionType::RunCommands,
 ];
-/// nav が受けるキー(Ctrl+Super / Ctrl+Alt と組み合わせる)と、メッセージの名前。config.kdl と揃える
+
+/// 受けるキー(Ctrl+Super / Ctrl+Alt と組み合わせる)と、メッセージの名前。config.kdl と揃える
 const NAV_KEYS: &[(char, &str)] = &[
     ('h', "prev_group"),
     ('l', "next_group"),
@@ -118,145 +163,244 @@ fn split_tree(title: &str) -> (usize, &str) {
     (depth, rest)
 }
 
-impl ZellijPlugin for State {
+impl State {
+    fn apply_config(&mut self, cfg: &BTreeMap<String, String>) {
+        if let Some(sep) = cfg.get("separator").and_then(|s| s.chars().next()) {
+            self.sep = sep;
+        }
+        if let Some(dg) = cfg.get("default_group") {
+            self.default_group = dg.clone();
+        }
+        if cfg.contains_key("attention") || cfg.contains_key("done") || cfg.contains_key("busy") {
+            let mark = |k: &str, d: &str| cfg.get(k).cloned().unwrap_or_else(|| d.to_string());
+            self.marks = vec![
+                (mark("attention", "🔔"), 3),
+                (mark("done", "✅"), 2),
+                (mark("busy", "⏳"), 1),
+            ];
+            self.marks.retain(|(m, _)| !m.is_empty());
+        }
+        if let Some(v) = cfg.get("command_tab") {
+            let parsed: Vec<(String, String)> = v
+                .split(';')
+                .filter_map(|kv| kv.split_once('='))
+                .map(|(k, c)| (k.trim().to_string(), c.trim().to_string()))
+                .filter(|(k, c)| !k.is_empty() && !c.is_empty())
+                .collect();
+            if parsed != self.command_keys {
+                self.command_keys = parsed;
+                self.bound_clients.clear();
+            }
+        }
+    }
+
+    fn ensure_keys_bound(&mut self, client_id: Option<ClientId>) {
+        if !self.permitted {
+            return;
+        }
+        let Some(cid) = client_id else { return };
+        if self.bound_clients.insert(cid) {
+            self.bind_keys_to_self();
+        }
+    }
+}
+
+impl ZellijSharedPlugin for State {
     fn load(&mut self, cfg: BTreeMap<String, String>) {
-        self.mode = match cfg.get("mode").map(String::as_str) {
-            Some("tabs") => Mode::Tabs,
-            Some("title") => Mode::Title,
-            Some("nav") => Mode::Nav,
-            _ => Mode::Groups,
-        };
-        self.sep = cfg.get("separator").and_then(|s| s.chars().next()).unwrap_or(':');
-        self.default_group = cfg.get("default_group").cloned().unwrap_or_else(|| "misc".into());
-        let mark = |k: &str, d: &str| cfg.get(k).cloned().unwrap_or_else(|| d.to_string());
-        self.marks = vec![
-            (mark("attention", "🔔"), 3),
-            (mark("done", "✅"), 2),
-            (mark("busy", "⏳"), 1),
-        ];
-        self.marks.retain(|(m, _)| !m.is_empty());
-        self.junction = cfg.get("junction").and_then(|v| v.parse().ok());
-        self.command_keys = cfg
-            .get("command_tab")
-            .map(|v| {
-                v.split(';')
-                    .filter_map(|kv| kv.split_once('='))
-                    .map(|(k, c)| (k.trim().to_string(), c.trim().to_string()))
-                    .filter(|(k, c)| !k.is_empty() && !c.is_empty())
-                    .collect()
-            })
-            .unwrap_or_default();
-        self.bottom = cfg.get("position").map(|v| v == "bottom").unwrap_or(false);
+        self.apply_config(&cfg);
         request_permission(PERMISSIONS);
+        // InitialKeybinds を購読しておくと、毎回の ModeUpdate に全キーバインド一覧が添付されなくなり軽くなる
         subscribe(&[
             EventType::TabUpdate,
             EventType::PaneUpdate,
             EventType::ModeUpdate,
+            EventType::InitialKeybinds,
             EventType::Mouse,
             EventType::PermissionRequestResult,
         ]);
     }
 
-    fn update(&mut self, event: Event) -> bool {
-        match event {
-            Event::PermissionRequestResult(PermissionStatus::Granted) => {
-                if self.mode == Mode::Nav && !self.keys_bound {
-                    self.keys_bound = true;
-                    self.bind_keys_to_self();
-                }
-                self.permitted = true;
-                if self.mode != Mode::Nav {
-                    // Alt+h/l などでフォーカスが入らないようにする(クリックは届く)
-                    set_selectable(false);
-                }
-                true
-            }
-            Event::TabUpdate(tabs) => {
-                self.tabs = tabs;
-                self.tabs.sort_by_key(|t| t.position);
-                if let Some(t) = self.tabs.iter().find(|t| t.active) {
-                    let g = self.split(&t.name).0;
-                    self.last_in_group.insert(g, t.tab_id);
-                }
-                self.mode != Mode::Nav
-            }
-            Event::PaneUpdate(manifest) => {
-                if self.mode == Mode::Nav {
-                    self.terminal_panes = manifest
-                        .panes
-                        .iter()
-                        .filter_map(|(pos, ps)| {
-                            let tiled = || ps.iter().filter(|p| !p.is_plugin && !p.is_floating);
-                            tiled().find(|p| p.is_focused).or_else(|| tiled().next()).map(|p| (*pos, p.id))
-                        })
-                        .collect();
-                    self.run_pending_commands(&manifest);
-                    self.name_default_tabs();
-                }
-                let me = get_plugin_ids().plugin_id;
-                let all: Vec<&PaneInfo> = manifest.panes.values().flatten().collect();
-                let mine = all.iter().find(|p| p.is_plugin && p.id == me);
-                let edge = mine.map(|p| p.pane_content_columns < p.pane_columns).unwrap_or(false);
-                let bottom = mine.map(|p| p.pane_content_rows < p.pane_rows).unwrap_or(false);
-                let redraw = (edge != self.zellij_edge && self.mode == Mode::Tabs)
-                    || (bottom != self.zellij_bottom && self.mode == Mode::Title);
-                self.zellij_edge = edge;
-                self.zellij_bottom = bottom;
-                let url = mine.and_then(|p| p.plugin_url.clone());
-                if let Some(url) = url {
-                    self.nav_id = all
-                        .iter()
-                        .find(|p| {
-                            p.is_plugin
-                                && p.is_suppressed
-                                && p.id != me
-                                && p.plugin_url.as_deref() == Some(url.as_str())
-                        })
-                        .map(|p| p.id);
-                }
-                redraw
-            }
-            Event::ModeUpdate(info) => {
-                self.mode_info = Some(info);
-                self.mode != Mode::Nav
-            }
-            Event::Mouse(m) => self.mouse(m),
-            _ => false,
+    fn slot_added(&mut self, slot: Slot) {
+        self.apply_config(&slot.configuration);
+        let mode = Mode::from_cfg(&slot.configuration);
+        if slot.kind == SlotKind::Pane && mode != Mode::Nav {
+            // Alt+h/l などでフォーカスが入らないようにする(クリックは届く)
+            set_selectable(false);
+        }
+        let junction = slot.configuration.get("junction").and_then(|v| v.parse().ok());
+        let bottom = slot.configuration.get("position").map(|v| v == "bottom").unwrap_or(false);
+        self.slots.insert(
+            slot.id,
+            SlotState {
+                mode,
+                bottom,
+                junction,
+                zellij_edge: false,
+                zellij_bottom: false,
+                ui: BTreeMap::new(),
+            },
+        );
+    }
+
+    fn slot_removed(&mut self, slot_id: SlotId) {
+        self.slots.remove(&slot_id);
+    }
+
+    fn client_connected(&mut self, client_id: ClientId) {
+        let c = self.clients.entry(client_id).or_default();
+        if c.mode_info.is_none() {
+            c.mode_info = self.latest_mode_info.clone();
+        }
+        if c.tabs.is_empty() && !self.latest_tabs.is_empty() {
+            c.tabs = self.latest_tabs.clone();
+        }
+        self.ensure_keys_bound(Some(client_id));
+    }
+
+    fn client_disconnected(&mut self, client_id: ClientId) {
+        self.clients.remove(&client_id);
+        self.bound_clients.remove(&client_id);
+        for slot in self.slots.values_mut() {
+            slot.ui.remove(&client_id);
         }
     }
 
-    fn pipe(&mut self, msg: PipeMessage) -> bool {
-        // キーは bind_keys_to_self で自分のプラグイン ID 宛て(MessagePluginId)にしてあるので、
-        // 押したクライアントのインスタンスにだけ、1 回だけ届く。
-        if self.mode != Mode::Nav {
-            return false;
+    fn update(&mut self, event: Event, context: EventContext) -> RenderResponse {
+        self.ensure_keys_bound(context.client_id);
+        match event {
+            Event::PermissionRequestResult(PermissionStatus::Granted) => {
+                self.permitted = true;
+                self.ensure_keys_bound(context.client_id);
+                self.name_default_tabs();
+                RenderResponse::All
+            }
+            Event::InitialKeybinds(_) => {
+                if let Some(cid) = context.client_id {
+                    self.clients.entry(cid).or_default();
+                }
+                RenderResponse::Nothing
+            }
+            Event::TabUpdate(mut tabs) => {
+                tabs.sort_by_key(|t| t.position);
+                self.latest_tabs = tabs.clone();
+                if self.permitted {
+                    self.name_default_tabs();
+                }
+                if let Some(cid) = context.client_id {
+                    let active_group_tab = tabs
+                        .iter()
+                        .find(|t| t.active)
+                        .map(|t| (self.split(&t.name).0, t.tab_id));
+                    let c = self.clients.entry(cid).or_default();
+                    c.tabs = tabs;
+                    if let Some((g, tab_id)) = active_group_tab {
+                        c.last_in_group.insert(g, tab_id);
+                    }
+                    RenderResponse::Client(cid)
+                } else {
+                    for c in self.clients.values_mut() {
+                        c.tabs = tabs.clone();
+                    }
+                    RenderResponse::All
+                }
+            }
+            Event::PaneUpdate(manifest) => {
+                self.terminal_panes = manifest
+                    .panes
+                    .iter()
+                    .filter_map(|(pos, ps)| {
+                        let tiled = || ps.iter().filter(|p| !p.is_plugin && !p.is_floating);
+                        tiled().find(|p| p.is_focused).or_else(|| tiled().next()).map(|p| (*pos, p.id))
+                    })
+                    .collect();
+                if self.permitted {
+                    self.run_pending_commands(&manifest);
+                    self.name_default_tabs();
+                }
+                let plugin_panes: BTreeMap<u32, &PaneInfo> = manifest
+                    .panes
+                    .values()
+                    .flatten()
+                    .filter(|p| p.is_plugin)
+                    .map(|p| (p.id, p))
+                    .collect();
+                let mut changed_slots = Vec::new();
+                for (&slot_id, slot) in self.slots.iter_mut() {
+                    let Some(p) = plugin_panes.get(&slot_id) else { continue };
+                    let edge = p.pane_content_columns < p.pane_columns;
+                    let bottom = p.pane_content_rows < p.pane_rows;
+                    let redraw = (edge != slot.zellij_edge && slot.mode == Mode::Tabs)
+                        || (bottom != slot.zellij_bottom && slot.mode == Mode::Title);
+                    slot.zellij_edge = edge;
+                    slot.zellij_bottom = bottom;
+                    if redraw {
+                        changed_slots.push(slot_id);
+                    }
+                }
+                if changed_slots.is_empty() {
+                    RenderResponse::Nothing
+                } else {
+                    RenderResponse::Slots(changed_slots)
+                }
+            }
+            Event::ModeUpdate(info) => {
+                self.latest_mode_info = Some(info.clone());
+                if let Some(cid) = context.client_id {
+                    self.clients.entry(cid).or_default().mode_info = Some(info);
+                    RenderResponse::Client(cid)
+                } else {
+                    for c in self.clients.values_mut() {
+                        c.mode_info = Some(info.clone());
+                    }
+                    RenderResponse::All
+                }
+            }
+            Event::Mouse(m) => {
+                let (Some(slot_id), Some(cid)) = (context.slot_id, context.client_id) else {
+                    return RenderResponse::Nothing;
+                };
+                if self.mouse(slot_id, cid, m) {
+                    RenderResponse::Slots(vec![slot_id])
+                } else {
+                    RenderResponse::Nothing
+                }
+            }
+            _ => RenderResponse::Nothing,
         }
+    }
+
+    fn pipe(&mut self, msg: PipeMessage, context: EventContext) -> RenderResponse {
+        self.ensure_keys_bound(context.client_id);
+        let Some(cid) = context.client_id else {
+            return RenderResponse::Nothing;
+        };
         match msg.name.as_str() {
-            "next" => self.step_tab(1),
-            "prev" => self.step_tab(-1),
-            "next_group" => self.step_group(1),
-            "prev_group" => self.step_group(-1),
-            "new_tab" => self.create_tab(NewTabKind::InGroup, None),
-            "new_group" => self.create_tab(NewTabKind::NewGroup, None),
-            "new_command_tab" => self.create_tab(NewTabKind::InGroup, msg.payload),
+            "next" => self.step_tab(cid, 1),
+            "prev" => self.step_tab(cid, -1),
+            "next_group" => self.step_group(cid, 1),
+            "prev_group" => self.step_group(cid, -1),
+            "new_tab" => self.create_tab(cid, NewTabKind::InGroup, None),
+            "new_group" => self.create_tab(cid, NewTabKind::NewGroup, None),
+            "new_command_tab" => self.create_tab(cid, NewTabKind::InGroup, msg.payload),
             "goto_group" => {
                 if let Some(g) = msg.payload {
-                    self.goto_group(&g);
+                    self.goto_group(cid, &g);
                 }
             }
             _ => {}
         }
-        false
+        RenderResponse::Nothing
     }
 
-    fn render(&mut self, rows: usize, cols: usize) {
+    fn render(&mut self, rows: usize, cols: usize, slot_id: SlotId, client_id: ClientId) {
         if !self.permitted {
             return;
         }
-        match self.mode {
-            Mode::Groups => self.render_groups(rows, cols),
-            Mode::Tabs => self.render_tabs(rows, cols),
-            Mode::Title => self.render_title(rows, cols),
+        let Some(mode) = self.slots.get(&slot_id).map(|s| s.mode) else { return };
+        match mode {
+            Mode::Groups => self.render_groups(rows, cols, slot_id, client_id),
+            Mode::Tabs => self.render_tabs(rows, cols, slot_id, client_id),
+            Mode::Title => self.render_title(rows, cols, slot_id, client_id),
             Mode::Nav => {}
         }
     }
@@ -281,10 +425,25 @@ impl State {
             .map(|(m, p)| (m.as_str(), *p))
     }
 
+    fn tabs_of(&self, cid: ClientId) -> &[TabInfo] {
+        self.clients
+            .get(&cid)
+            .filter(|c| !c.tabs.is_empty())
+            .map(|c| c.tabs.as_slice())
+            .unwrap_or(&self.latest_tabs)
+    }
+
+    fn mode_info_of(&self, cid: ClientId) -> Option<&ModeInfo> {
+        self.clients
+            .get(&cid)
+            .and_then(|c| c.mode_info.as_ref())
+            .or(self.latest_mode_info.as_ref())
+    }
+
     /// グループ名を、タブに初めて出てくる順に並べる。
-    fn groups(&self) -> Vec<String> {
+    fn groups(&self, cid: ClientId) -> Vec<String> {
         let mut out: Vec<String> = Vec::new();
-        for t in &self.tabs {
+        for t in self.tabs_of(cid) {
             let g = self.split(&t.name).0;
             if !out.contains(&g) {
                 out.push(g);
@@ -293,21 +452,21 @@ impl State {
         out
     }
 
-    fn tabs_in(&self, group: &str) -> Vec<&TabInfo> {
-        self.tabs.iter().filter(|t| self.split(&t.name).0 == group).collect()
+    fn tabs_in(&self, cid: ClientId, group: &str) -> Vec<&TabInfo> {
+        self.tabs_of(cid).iter().filter(|t| self.split(&t.name).0 == group).collect()
     }
 
-    fn active(&self) -> Option<&TabInfo> {
-        self.tabs.iter().find(|t| t.active)
+    fn active(&self, cid: ClientId) -> Option<&TabInfo> {
+        self.tabs_of(cid).iter().find(|t| t.active)
     }
 
-    fn active_group(&self) -> Option<String> {
-        self.active().map(|t| self.split(&t.name).0)
+    fn active_group(&self, cid: ClientId) -> Option<String> {
+        self.active(cid).map(|t| self.split(&t.name).0)
     }
 
     /// グループの中で一番注意が必要なマーク。今見ているタブは数えない。
-    fn group_mark(&self, group: &str) -> Option<String> {
-        self.tabs_in(group)
+    fn group_mark(&self, cid: ClientId, group: &str) -> Option<String> {
+        self.tabs_in(cid, group)
             .into_iter()
             .filter(|t| !t.active)
             .filter_map(|t| {
@@ -326,9 +485,9 @@ impl State {
         switch_tab_to(t.position as u32 + 1);
     }
 
-    fn step_tab(&self, d: isize) {
-        let Some(g) = self.active_group() else { return };
-        let list = self.tabs_in(&g);
+    fn step_tab(&self, cid: ClientId, d: isize) {
+        let Some(g) = self.active_group(cid) else { return };
+        let list = self.tabs_in(cid, &g);
         let Some(i) = list.iter().position(|t| t.active) else { return };
         let n = list.len() as isize;
         if n < 2 {
@@ -337,23 +496,24 @@ impl State {
         self.switch_to(list[((i as isize + d).rem_euclid(n)) as usize]);
     }
 
-    fn step_group(&self, d: isize) {
-        let groups = self.groups();
-        let Some(cur) = self.active_group() else { return };
+    fn step_group(&self, cid: ClientId, d: isize) {
+        let groups = self.groups(cid);
+        let Some(cur) = self.active_group(cid) else { return };
         let Some(i) = groups.iter().position(|g| *g == cur) else { return };
         let n = groups.len() as isize;
         if n < 2 {
             return;
         }
-        self.goto_group(&groups[((i as isize + d).rem_euclid(n)) as usize].clone());
+        self.goto_group(cid, &groups[((i as isize + d).rem_euclid(n)) as usize]);
     }
 
     /// そのグループで最後に見ていたタブを開く。覚えていなければ先頭のタブ。
-    fn goto_group(&self, g: &str) {
-        let list = self.tabs_in(g);
+    fn goto_group(&self, cid: ClientId, g: &str) {
+        let list = self.tabs_in(cid, g);
         let target = self
-            .last_in_group
-            .get(g)
+            .clients
+            .get(&cid)
+            .and_then(|c| c.last_in_group.get(g))
             .and_then(|id| list.iter().find(|t| t.tab_id == *id))
             .or(list.first());
         if let Some(t) = target {
@@ -363,16 +523,11 @@ impl State {
 
     // ------------------------------------------------ キーの割り当て
     //
-    // config.kdl の MessagePlugin(URL 宛て)は、つないでいるクライアントの数だけあるインスタンス全部に届き、
-    // 誰が押したかも分からない。そのため、押していないクライアントのタブまで動いてしまう。
-    // MessagePluginId(プラグイン ID 宛て)なら、押したクライアントのインスタンスにだけ届く。ただしプラグイン ID は
-    // 起動するまで分からないので、nav が起動したときに自分の ID 宛てへ割り当てを差し替える。
-    // こうすると、どのタブを見るかは zellij の mirror_session の設定どおりになる(true なら全員、false なら押した人だけ)。
-    // 差し替えられなかった場合(権限が無いなど)は、config.kdl の割り当てがそのまま使われる。
+    // O / I や設定の command_tab のキーを足し、H / L / N / P と合わせて自分のインスタンス ID 宛て
+    // (MessagePluginId)に割り当てる。reconfigure は呼び出し元のクライアントごとに効くので、
+    // 接続したクライアントごとに 1 回ずつ実行する。
 
     fn bind_keys_to_self(&self) {
-        // rebind_keys は Action をプラグインから送るときに KeybindPipe の中身(名前や ID)が落ちるので、
-        // KDL の文字列で渡せる reconfigure を使う(既存の設定に重ねられる)
         let me = get_plugin_ids().plugin_id;
         let binds: String = NAV_KEYS
             .iter()
@@ -395,13 +550,13 @@ impl State {
 
     // ------------------------------------------------ 新しいタブ
     //
-    // キー(O / I / command_tab)は押したクライアントのインスタンスにだけ届くので、create_tab が最初から
+    // キー(O / I / command_tab)は押したクライアントの client_id 付きで届くので、create_tab が最初から
     // 正しい名前で 1 つだけ作る。仮の名前で作って後から付け替えることはしない。
 
     /// 新しいタブを、最初から「グループ名:ディレクトリ名」の名前で作り、グループの最後のタブの次へ置く。
     /// cwd は今のタブでフォーカスのあるペインのもの。command があれば、そのタブのシェルをコマンドに置き換える。
-    fn create_tab(&mut self, kind: NewTabKind, command: Option<String>) {
-        let Some(cur) = self.active().cloned() else { return };
+    fn create_tab(&mut self, cid: ClientId, kind: NewTabKind, command: Option<String>) {
+        let Some(cur) = self.active(cid).cloned() else { return };
         let cwd = self
             .terminal_panes
             .get(&cur.position)
@@ -415,7 +570,7 @@ impl State {
             .to_string();
         let group = match kind {
             NewTabKind::NewGroup => {
-                let groups = self.groups();
+                let groups = self.groups(cid);
                 (1..)
                     .map(|i| if i == 1 { "new".to_string() } else { format!("new{}", i) })
                     .find(|n| !groups.contains(n))
@@ -423,14 +578,16 @@ impl State {
             }
             NewTabKind::InGroup => self.split(&cur.name).0,
         };
-        let before: std::collections::BTreeSet<u32> = self.terminal_panes.values().copied().collect();
+        let before: BTreeSet<u32> = self.terminal_panes.values().copied().collect();
+        let tabs = self.tabs_of(cid);
+        let last = tabs.iter().filter(|t| self.split(&t.name).0 == group).map(|t| t.position).max();
+        let total_tabs = tabs.len();
         let Some(id) = new_tab(Some(format!("{}{}{}", group, self.sep, title)), cwd.clone()) else {
             return;
         };
         // 新しいタブは末尾にできる。同じグループの最後のタブの次へ動かす
-        let last = self.tabs.iter().filter(|t| self.split(&t.name).0 == group).map(|t| t.position).max();
         if let Some(l) = last {
-            if l + 1 < self.tabs.len() {
+            if l + 1 < total_tabs {
                 run_action(
                     Action::MoveTabToPosition { id: id as u64, position: (l + 1) as u64 },
                     BTreeMap::new(),
@@ -442,11 +599,10 @@ impl State {
         }
     }
 
-    /// 新しいタブのペインが見えたら、そのシェルをコマンドのペインに置き換える。
     /// zellij が既定の名前(「Tab #N」。グループの無い `zellij` の起動や CLI の new-tab で付く)を付けたタブを、
-    /// 「default_group:ディレクトリ名」に付け替える。どのインスタンスも同じ名前を付けるので、重なっても結果は同じ
+    /// 「default_group:ディレクトリ名」に付け替える。
     fn name_default_tabs(&self) {
-        for t in &self.tabs {
+        for t in &self.latest_tabs {
             let Some(n) = t.name.strip_prefix("Tab #") else { continue };
             if n.is_empty() || !n.chars().all(|c| c.is_ascii_digit()) {
                 continue;
@@ -462,6 +618,7 @@ impl State {
         }
     }
 
+    /// 新しいタブのペインが見えたら、そのシェルをコマンドのペインに置き換える。
     fn run_pending_commands(&mut self, manifest: &PaneManifest) {
         if self.pending_commands.is_empty() {
             return;
@@ -470,7 +627,7 @@ impl State {
         for (tab_id, cmd, cwd, before) in pending {
             // そのタブの position(TabUpdate が先に届いている必要がある)で、作る前に無かったペインを探す
             let pane = self
-                .tabs
+                .latest_tabs
                 .iter()
                 .find(|t| t.tab_id == tab_id)
                 .and_then(|t| manifest.panes.get(&t.position))
@@ -495,8 +652,8 @@ impl State {
     // キー(Ctrl+Cmd+U / Y)は config.kdl の Run から、ダブルクリックはここから開く。
 
     /// tab_id のタブの題名(group なら、そのタブのグループの名前)を変える入力欄を、今のタブに浮かべて開く。
-    fn open_rename(&self, tab_id: usize, group: bool) {
-        if let Some(t) = self.tabs.iter().find(|t| t.tab_id == tab_id) {
+    fn open_rename(&self, cid: ClientId, tab_id: usize, group: bool) {
+        if let Some(t) = self.tabs_of(cid).iter().find(|t| t.tab_id == tab_id) {
             if !t.active {
                 self.switch_to(t);
             }
@@ -528,58 +685,33 @@ impl State {
         open_command_pane_floating(run, at, BTreeMap::new());
     }
 
-    /// 最後に見ていたタブは裏の nav が覚えているので、グループ間の移動はそちらに頼む。
-    fn ask_nav(&self, name: &str, payload: Option<&str>) {
-        match self.nav_id {
-            Some(id) => {
-                let mut m = MessageToPlugin::new(name).with_destination_plugin_id(id);
-                if let Some(p) = payload {
-                    m = m.with_payload(p);
-                }
-                pipe_message_to_plugin(m);
-            }
-            None => match (name, payload) {
-                ("goto_group", Some(g)) => {
-                    if let Some(t) = self.tabs_in(g).first() {
-                        self.switch_to(t);
-                    }
-                }
-                ("next_group", _) => self.step_group(1),
-                ("prev_group", _) => self.step_group(-1),
-                _ => {}
-            },
-        }
-    }
-
-    fn mouse(&mut self, m: Mouse) -> bool {
-        match self.mode {
-            Mode::Groups => self.mouse_groups(m),
-            Mode::Tabs => self.mouse_tabs(m),
+    fn mouse(&mut self, slot_id: SlotId, cid: ClientId, m: Mouse) -> bool {
+        let Some(mode) = self.slots.get(&slot_id).map(|s| s.mode) else { return false };
+        match mode {
+            Mode::Groups => self.mouse_groups(slot_id, cid, m),
+            Mode::Tabs => self.mouse_tabs(slot_id, cid, m),
             Mode::Title | Mode::Nav => false,
         }
     }
 
     /// compact-bar と同じ: クリックで切り替え、ホイールで前後に移る、
     /// モード表示をクリックすると元のモードに戻る。
-    /// バーを描いている行(下に置くときは、上に線がある分 1 行下)
-    fn bar_line(&self) -> isize {
-        if self.bottom { 1 } else { 0 }
-    }
-
-    fn mouse_groups(&mut self, m: Mouse) -> bool {
-        let at = |col: usize| {
-            self.regions
-                .iter()
-                .find(|(s, e, _)| *s <= col && col < *e)
+    fn mouse_groups(&mut self, slot_id: SlotId, cid: ClientId, m: Mouse) -> bool {
+        let Some(slot) = self.slots.get(&slot_id) else { return false };
+        let bar_line: isize = if slot.bottom { 1 } else { 0 };
+        let hit = |col: usize| {
+            slot.ui
+                .get(&cid)
+                .and_then(|ui| ui.regions.iter().find(|(s, e, _)| *s <= col && col < *e))
                 .map(|(_, _, r)| r.clone())
         };
         match m {
             Mouse::LeftClick(line, col) => {
                 // 横線の行は対象外
-                match if line == self.bar_line() { at(col) } else { None } {
-                    Some(Region::Group(g)) => self.ask_nav("goto_group", Some(&g)),
+                match if line == bar_line { hit(col) } else { None } {
+                    Some(Region::Group(g)) => self.goto_group(cid, &g),
                     Some(Region::Mode) => {
-                        if let Some(info) = &self.mode_info {
+                        if let Some(info) = self.mode_info_of(cid) {
                             let base = info.base_mode.unwrap_or(InputMode::Normal);
                             if info.mode != base {
                                 switch_to_input_mode(&base);
@@ -590,66 +722,72 @@ impl State {
                 }
                 false
             }
-            Mouse::DoubleClick(line, col) if line == self.bar_line() => {
-                if let Some(Region::Group(g)) = at(col) {
+            Mouse::DoubleClick(line, col) if line == bar_line => {
+                if let Some(Region::Group(g)) = hit(col) {
                     // グループの中で今見ているタブ(無ければ最初のタブ)を開いて、その上で入力する
-                    let list = self.tabs_in(&g);
+                    let list = self.tabs_in(cid, &g);
                     let t = list.iter().find(|t| t.active).or(list.first()).map(|t| t.tab_id);
                     if let Some(id) = t {
-                        self.open_rename(id, true);
+                        self.open_rename(cid, id, true);
                     }
                 }
                 false
             }
             Mouse::ScrollUp(_) => {
-                self.ask_nav("next_group", None);
+                self.step_group(cid, 1);
                 false
             }
             Mouse::ScrollDown(_) => {
-                self.ask_nav("prev_group", None);
+                self.step_group(cid, -1);
                 false
             }
             Mouse::Hover(line, col) => {
-                let h = if line == self.bar_line() { at(col) } else { None };
-                let changed = h != self.hover_region;
-                self.hover_region = h;
+                let h = if line == bar_line { hit(col) } else { None };
+                let ui = self.slots.get_mut(&slot_id).unwrap().ui.entry(cid).or_default();
+                let changed = h != ui.hover_region;
+                ui.hover_region = h;
                 changed
             }
             _ => false,
         }
     }
 
-    fn mouse_tabs(&mut self, m: Mouse) -> bool {
-        let at = |line: isize| {
-            self.rows.iter().find(|(r, _)| *r as isize == line).map(|(_, p)| *p)
+    fn mouse_tabs(&mut self, slot_id: SlotId, cid: ClientId, m: Mouse) -> bool {
+        let hit = |s: &State, line: isize| {
+            s.slots
+                .get(&slot_id)
+                .and_then(|slot| slot.ui.get(&cid))
+                .and_then(|ui| ui.rows.iter().find(|(r, _)| *r as isize == line))
+                .map(|(_, p)| *p)
         };
         match m {
             Mouse::LeftClick(line, _) => {
-                if let Some(pos) = at(line) {
+                if let Some(pos) = hit(self, line) {
                     switch_tab_to(pos as u32 + 1);
                 }
                 false
             }
             Mouse::DoubleClick(line, _) => {
-                if let Some(pos) = at(line) {
-                    if let Some(t) = self.tabs.iter().find(|t| t.position == pos) {
-                        self.open_rename(t.tab_id, false);
+                if let Some(pos) = hit(self, line) {
+                    if let Some(tab_id) = self.tabs_of(cid).iter().find(|t| t.position == pos).map(|t| t.tab_id) {
+                        self.open_rename(cid, tab_id, false);
                     }
                 }
                 false
             }
             Mouse::ScrollUp(_) => {
-                self.step_tab(-1);
+                self.step_tab(cid, -1);
                 false
             }
             Mouse::ScrollDown(_) => {
-                self.step_tab(1);
+                self.step_tab(cid, 1);
                 false
             }
             Mouse::Hover(line, _) => {
-                let h = at(line);
-                let changed = h != self.hover_tab;
-                self.hover_tab = h;
+                let h = hit(self, line);
+                let ui = self.slots.get_mut(&slot_id).unwrap().ui.entry(cid).or_default();
+                let changed = h != ui.hover_tab;
+                ui.hover_tab = h;
                 changed
             }
             _ => false,
@@ -732,20 +870,23 @@ struct Part {
 }
 
 impl State {
-    fn separator(&self) -> &'static str {
+    fn separator(info: &ModeInfo) -> &'static str {
         // zellij の arrow_fonts は名前と逆で、true のとき simplified_ui(矢印フォント無し)
-        match &self.mode_info {
-            Some(i) if i.capabilities.arrow_fonts => "",
-            _ => "\u{e0b0}",
-        }
+        if info.capabilities.arrow_fonts { "" } else { "\u{e0b0}" }
     }
 
     /// 下のバー。compact-bar と同じく「 Zellij (セッション名) モード 」に続けてリボンを並べ、
     /// 入りきらないときは今のグループの周りだけを出して、左右に「← +N」「+N →」を付ける。
-    fn render_groups(&mut self, rows: usize, cols: usize) {
-        let Some(info) = self.mode_info.clone() else { return };
+    fn render_groups(&mut self, rows: usize, cols: usize, slot_id: SlotId, cid: ClientId) {
+        let Some(info) = self.mode_info_of(cid).cloned() else { return };
+        let Some((bottom, junction, hover_region)) = self.slots.get(&slot_id).map(|s| {
+            let hr = s.ui.get(&cid).and_then(|u| u.hover_region.clone());
+            (s.bottom, s.junction, hr)
+        }) else {
+            return;
+        };
         let c = info.style.colors;
-        let sep = self.separator();
+        let sep = Self::separator(&info);
         let sepw = sep.width();
         let bar_bg = c.text_unselected.background;
         let bar = format!("{}{}", fg(c.text_unselected.base), bg(bar_bg));
@@ -770,15 +911,15 @@ impl State {
         });
 
         // グループのリボン
-        let active = self.active_group();
-        let fullscreen = self.active().map(|t| t.is_fullscreen_active).unwrap_or(false);
-        let sync = self.active().map(|t| t.is_sync_panes_active).unwrap_or(false);
-        let groups = self.groups();
+        let active = self.active_group(cid);
+        let fullscreen = self.active(cid).map(|t| t.is_fullscreen_active).unwrap_or(false);
+        let sync = self.active(cid).map(|t| t.is_sync_panes_active).unwrap_or(false);
+        let groups = self.groups(cid);
         let parts: Vec<Part> = groups
             .iter()
             .map(|g| {
                 let is_active = Some(g) == active.as_ref();
-                let mut label = match self.group_mark(g) {
+                let mut label = match self.group_mark(cid, g) {
                     Some(m) => format!(" {} {} ", m, g),
                     None => format!(" {} ", g),
                 };
@@ -787,7 +928,7 @@ impl State {
                 } else if is_active && sync {
                     label = label.trim_end().to_string() + " (SYNC) ";
                 }
-                let hovered = self.hover_region == Some(Region::Group(g.clone()));
+                let hovered = hover_region == Some(Region::Group(g.clone()));
                 let decl = if is_active {
                     c.ribbon_selected
                 } else if hovered {
@@ -840,7 +981,7 @@ impl State {
 
         let mut out = String::new();
         let mut x = 0;
-        self.regions.clear();
+        let mut regions = Vec::new();
         let push = |p: Part, out: &mut String, x: &mut usize, regions: &mut Vec<(usize, usize, Region)>| {
             if let Some(r) = p.region {
                 regions.push((*x, *x + p.width, r));
@@ -850,43 +991,52 @@ impl State {
             *x += p.width;
         };
         for p in prefix {
-            push(p, &mut out, &mut x, &mut self.regions);
+            push(p, &mut out, &mut x, &mut regions);
         }
         if lo > 0 {
             let mut p = indicator(lo, true);
             p.region = Some(Region::Group(groups[lo - 1].clone()));
-            push(p, &mut out, &mut x, &mut self.regions);
+            push(p, &mut out, &mut x, &mut regions);
         }
         let n = parts.len();
         for p in parts.into_iter().skip(lo).take(hi - lo) {
-            push(p, &mut out, &mut x, &mut self.regions);
+            push(p, &mut out, &mut x, &mut regions);
         }
         if hi < n {
             let mut p = indicator(n - hi, false);
             p.region = Some(Region::Group(groups[hi].clone()));
-            push(p, &mut out, &mut x, &mut self.regions);
+            push(p, &mut out, &mut x, &mut regions);
         }
         out.push_str(&bar);
         out.push_str(&" ".repeat(cols.saturating_sub(x)));
         out.push_str(RESET);
+        if let Some(slot) = self.slots.get_mut(&slot_id) {
+            slot.ui.entry(cid).or_default().regions = regions;
+        }
         // 高さがあれば、ほかの領域との境目に横線を引く(上に置くならバーの下、下に置くならバーの上)
         if rows >= 2 {
             let mut l: Vec<char> = "─".repeat(cols).chars().collect();
-            if let Some(j) = self.junction.filter(|j| *j < cols) {
-                l[j] = if self.bottom { '┴' } else { '┬' };
+            if let Some(j) = junction.filter(|j| *j < cols) {
+                l[j] = if bottom { '┴' } else { '┬' };
             }
             let l = format!("{}{}{}", self.line_style(), l.into_iter().collect::<String>(), RESET);
-            out = if self.bottom { format!("{}\r\n{}", l, out) } else { format!("{}\r\n{}", out, l) };
+            out = if bottom { format!("{}\r\n{}", l, out) } else { format!("{}\r\n{}", out, l) };
         }
         print!("{}", out);
     }
 
     /// 左のサイドバー。今のグループのタブを、右端が区切り記号のリボンで上下に並べる。
-    fn render_tabs(&mut self, rows: usize, full_cols: usize) {
-        let Some(info) = self.mode_info.clone() else { return };
+    fn render_tabs(&mut self, rows: usize, full_cols: usize, slot_id: SlotId, cid: ClientId) {
+        let Some(info) = self.mode_info_of(cid).cloned() else { return };
+        let Some((zellij_edge, junction, hover_tab)) = self.slots.get(&slot_id).map(|s| {
+            let ht = s.ui.get(&cid).and_then(|u| u.hover_tab);
+            (s.zellij_edge, s.junction, ht)
+        }) else {
+            return;
+        };
         // 右端の 1 桁は作業領域との境目の線にする(線の桁には背景色を付けない)。
         // zellij がすでに境界線を引いている(レイアウトによってはそうなる)ときは、それに任せる
-        let (cols, line) = if self.zellij_edge {
+        let (cols, line) = if zellij_edge {
             (full_cols, String::new())
         } else {
             (full_cols.saturating_sub(1), format!("{}{}│{}", RESET, self.line_style(), RESET))
@@ -895,21 +1045,24 @@ impl State {
         let bar_bg = c.text_unselected.background;
         let bar = format!("{}{}", fg(c.text_unselected.base), bg(bar_bg));
         let blank = format!("{}{}{}", bar, " ".repeat(cols), RESET);
-        self.rows.clear();
-        let Some(g) = self.active_group() else {
+        let Some(g) = self.active_group(cid) else {
+            if let Some(slot) = self.slots.get_mut(&slot_id) {
+                slot.ui.entry(cid).or_default().rows.clear();
+            }
             print!("{}", vec![blank + &line; rows].join("\r\n"));
             return;
         };
         let list: Vec<(usize, String, bool)> = self
-            .tabs_in(&g)
+            .tabs_in(cid, &g)
             .into_iter()
             .map(|t| (t.position, self.split(&t.name).1, t.active))
             .collect();
 
+        let mut row_map = Vec::new();
         let mut lines: Vec<String> = Vec::new();
         let head = format!("{} ({})", g, list.len());
         lines.push(blank.clone());
-        lines.push(format!("{}{} {}{}", bar, BOLD, pad(&truncate(&head, cols.saturating_sub(1)), cols - 1), RESET));
+        lines.push(format!("{}{} {}{}", bar, BOLD, pad(&truncate(&head, cols.saturating_sub(1)), cols.saturating_sub(1)), RESET));
         lines.push(blank.clone());
         let top = lines.len();
         // 今のタブが見える位置までずらす
@@ -960,15 +1113,18 @@ impl State {
             let gw = gutter.width();
             let t = truncate(&title, cols.saturating_sub(gw + 1));
             let rest = " ".repeat(cols.saturating_sub(gw + t.width()));
-            self.rows.push((lines.len(), *pos));
+            row_map.push((lines.len(), *pos));
             lines.push(if *active {
                 format!("{}{}{}{}{}{}{}{}{}", bar, gutter, BOLD, UNDERLINE, t, RESET, bar, rest, RESET)
-            } else if self.hover_tab == Some(*pos) {
+            } else if hover_tab == Some(*pos) {
                 let d = c.ribbon_hover_style();
                 format!("{}{}{}{}{}{}", fg(d.base), bg(d.background), gutter, t, rest, RESET)
             } else {
                 format!("{}{}{}{}{}", bar, gutter, t, rest, RESET)
             });
+        }
+        if let Some(slot) = self.slots.get_mut(&slot_id) {
+            slot.ui.entry(cid).or_default().rows = row_map;
         }
         while lines.len() < rows {
             lines.push(blank.clone());
@@ -978,32 +1134,33 @@ impl State {
             .into_iter()
             .take(rows)
             .enumerate()
-            .map(|(i, l)| l + if Some(i) == self.junction { &joint } else { &line })
+            .map(|(i, l)| l + if Some(i) == junction { &joint } else { &line })
             .collect();
         print!("{}", lines.join("\r\n"));
     }
 
     /// 作業領域の上。1 行目に今のタブの題名を背景色なしの太字で出し、
     /// 2 行目(高さがあれば)に作業領域との境目の横線を引く。
-    fn render_title(&mut self, rows: usize, cols: usize) {
-        let Some(info) = self.mode_info.clone() else { return };
+    fn render_title(&mut self, rows: usize, cols: usize, slot_id: SlotId, cid: ClientId) {
+        let Some(info) = self.mode_info_of(cid).cloned() else { return };
+        let zellij_bottom = self.slots.get(&slot_id).map(|s| s.zellij_bottom).unwrap_or(false);
         let c = info.style.colors;
-        let title = self.breadcrumb();
+        let title = self.breadcrumb(cid);
         let text = pad(&format!(" {}", truncate(&title, cols.saturating_sub(2))), cols);
         let mut out = format!("{}{}{}{}", fg(c.text_unselected.base), BOLD, text, RESET);
-        if rows >= 2 && !self.zellij_bottom {
+        if rows >= 2 && !zellij_bottom {
             out.push_str(&format!("\r\n{}{}{}", self.line_style(), "─".repeat(cols), RESET));
         }
         print!("{}", out);
     }
 
     /// 今のタブの題名。ツリーの子なら「親 › 子」のように親からの道筋を付ける(状態マークは今のタブだけ)。
-    fn breadcrumb(&self) -> String {
-        let Some(a) = self.active() else { return String::new() };
+    fn breadcrumb(&self, cid: ClientId) -> String {
+        let Some(a) = self.active(cid) else { return String::new() };
         let (g, title) = self.split(&a.name);
         let (mut depth, own) = split_tree(&title);
         let mut parts = vec![own.to_string()];
-        let list = self.tabs_in(&g);
+        let list = self.tabs_in(cid, &g);
         let Some(i) = list.iter().position(|t| t.tab_id == a.tab_id) else { return own.to_string() };
         for t in list[..i].iter().rev() {
             if depth == 0 {

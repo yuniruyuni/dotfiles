@@ -69,15 +69,15 @@ dotfiles の `zellij/config.kdl` が実例です。要点は次のとおりで�
 default_layout "tab-groups"
 
 load_plugins {
-    // キーを受けて移動などをする役(画面には出ない)
+    // 裏に置く設定スロット(画面には出ない)
     "file:~/.config/zellij/plugins/tab-groups.wasm" {
         mode "nav"
         // command_tab "Ctrl q=lazygit"   // 使うときだけ。キーでコマンドが動くタブを今のグループに作る
     }
 }
 
-// h/l/n/p は、nav が起動時に自分宛て(押したクライアントにだけ届く)へ差し替える。
-// o / i と command_tab のキーは nav が起動時に足すので、ここには書かない
+// h/l/n/p は、クライアント接続時にインスタンス ID 宛て(MessagePluginId)へ差し替える。
+// o / i と command_tab のキーもそのときに足すので、ここには書かない
 keybinds {
     shared_except "locked" {
         bind "Ctrl Super n" "Ctrl Alt n" { MessagePlugin "file:~/.config/zellij/plugins/tab-groups.wasm" { name "next"; mode "nav"; }; }
@@ -91,7 +91,7 @@ keybinds {
 
 zellij 0.46.1 で分かった制約と対処です。
 
-- zellij はプラグインを接続中のクライアントごとのインスタンスで動かし、`MessagePlugin`(URL 宛て)は全インスタンスに届きます(送り主も分かりません)。プラグインでタブを作るとインスタンスの数だけできてしまうので、nav は起動時に `reconfigure` でキーを `MessagePluginId <自分の ID>` に差し替えます。これは押したクライアントのインスタンスにだけ届きます(`rebind_keys` は、プラグインから送ると `KeybindPipe` の中身が落ちるので使えません)。
+- `ZellijSharedPlugin`(`register_shared_plugin!`)として実装しているため、タブやクライアントが増えてもセッション全体で 1 インスタンスだけが動き、アタッチ時のインスタンス複製は起きません。接続したクライアントごとに `reconfigure` で H / L / N / P / O / I と `command_tab` のキーを `MessagePluginId <自分の ID>` に割り当てます(`rebind_keys` は、プラグインから送ると `KeybindPipe` の中身が落ちるので使えません)。`EventType::InitialKeybinds` も購読し、毎回の `ModeUpdate` に全キーバインド一覧が添付されるのを省いています。
 - 権限は `ReadApplicationState`・`ChangeApplicationState`・`MessageAndLaunchOtherPlugins`・`RunActionsAsUser`・`Reconfigure`・`RunCommands`(command_tab のタブと、名前を変える入力欄のため)です。permissions.kdl に足りない権限があると、全部が許可待ちのまま止まります。install.sh が書き直します。
 
 - プラグインへのキー入力では日本語が壊れます(文字コードの下位 1 バイトしか届かない)。名前の入力は、フローティングのペインで動かす `tab-groups-rename`(端末の入力欄)で受けます。
@@ -115,4 +115,4 @@ tab-groups/test/run.sh new_tab_basic   # 1 つだけ
 
 クライアントが 2 つ以上あるときの H / L / N / P / U / Y は、zellij の `mirror_session` の設定に従います(`true` なら全員が一緒に動き、既定の `false` なら押したクライアントだけが動きます)。
 
-config.kdl の `MessagePlugin`(URL 宛て)はすべてのクライアントのインスタンスに届き、誰が押したかも分かりません。そのため nav は起動時に、これらのキーを自分のプラグイン ID 宛て(`MessagePluginId`)に差し替えます。この差し替えには `Reconfigure` の権限が要ります(install.sh が permissions.kdl に書きます)。
+クライアントごとに `reconfigure` でキーをインスタンス ID 宛て(`MessagePluginId`)に割り当て、押したクライアントの `client_id` 付きで受け取ります。この割り当てには `Reconfigure` の権限が要ります(install.sh が permissions.kdl に書きます)。

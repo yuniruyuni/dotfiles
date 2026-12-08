@@ -145,8 +145,8 @@ keybinds clear-defaults=true {
         // tab-groups(グループ = 下のバー、グループ内のタブ = 左のサイドバー)の操作。
         // Ctrl+Cmd(Super)は端末が kitty キーボードプロトコルで Super を送るときだけ届く。
         // Windows は Cmd が無いので Ctrl+Alt で同じ動きにする(Windows Terminal 側で sendInput が要るキーもある)。
-        // h/l/n/p は、tab-groups の nav が起動時に自分のプラグイン ID 宛て(押したクライアントにだけ届く)へ差し替える。
-        // o(新しいタブ)/ i(新しいグループ)は nav が起動時に足す。
+        // h/l/n/p は、tab-groups がクライアント接続時に自分のインスタンス ID 宛てへ差し替える。
+        // o(新しいタブ)/ i(新しいグループ)もそのときに足す。
         // どれも最初から「グループ名:ディレクトリ名」の名前でタブを作る。
         bind "Ctrl Super h" "Ctrl Alt h" { MessagePlugin "file:~/.config/zellij/plugins/tab-groups.wasm" { name "prev_group"; mode "nav"; }; }  // 前のグループ
         bind "Ctrl Super l" "Ctrl Alt l" { MessagePlugin "file:~/.config/zellij/plugins/tab-groups.wasm" { name "next_group"; mode "nav"; }; }  // 次のグループ
@@ -305,7 +305,7 @@ plugins {
 // eg. "https://example.com/my-plugin.wasm"
 load_plugins {
     zellij:link
-    // tab-groups の操作役(画面には出ない)。キー(MessagePlugin)はこれが受ける
+    // tab-groups の裏スロット(画面には出ない。command_tab などの設定を受け、タブ 0 個の間もインスタンスを保つ)
     "file:~/.config/zellij/plugins/tab-groups.wasm" {
         mode "nav"
     }
