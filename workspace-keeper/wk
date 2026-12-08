@@ -384,6 +384,15 @@ def zj(*args: str, session: str | None = None, check: bool = True) -> str:
     return r.stdout
 
 
+def zj_many(calls: list[tuple[tuple[str, ...], str | None]]) -> list[str]:
+    """zj(*args, session=..., check=False) をまとめて並列に呼ぶ。結果は calls と同じ順。"""
+    if len(calls) <= 1:
+        return [zj(*args, session=session, check=False) for args, session in calls]
+    from concurrent.futures import ThreadPoolExecutor
+    with ThreadPoolExecutor(max_workers=min(16, len(calls))) as ex:
+        return list(ex.map(lambda c: zj(*c[0], session=c[1], check=False), calls))
+
+
 def zj_sessions() -> dict[str, str]:
     """{name: 'active' | 'exited'}"""
     out = zj("list-sessions", "-n", check=False)
@@ -697,28 +706,48 @@ def find_self_pid(sessions: list[dict]) -> int | None:
     return None
 
 
-def stop_one(s: dict, term_timeout: float = 10.0) -> None:
-    """SIGTERM → (timeout) → SIGKILL。結果を s に書き込む。"""
-    agent = s.get("agent") or "claude"
-    pid, start = s["pid"], s["proc_start"]
-    if proc_alive(pid, start, agent):
+STOP_POLL_SEC = 0.05
+
+
+def _alive(s: dict) -> bool:
+    return proc_alive(s["pid"], s["proc_start"], s.get("agent") or "claude")
+
+
+def _signal_and_wait(sessions: list[dict], sig: int, timeout: float) -> list[dict]:
+    """生きているもの全部に sig を送り、全部が終わるか timeout まで待つ。まだ生きているものを返す。"""
+    left = [s for s in sessions if _alive(s)]
+    for s in left:
         try:
-            os.kill(pid, signal.SIGTERM)
+            os.kill(s["pid"], sig)
         except ProcessLookupError:
             pass
-        deadline = time.time() + term_timeout
-        while time.time() < deadline and proc_alive(pid, start, agent):
-            time.sleep(0.2)
-        if proc_alive(pid, start, agent):
-            s["killed"] = True
-            try:
-                os.kill(pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
-            deadline = time.time() + 5
-            while time.time() < deadline and proc_alive(pid, start, agent):
-                time.sleep(0.2)
-    if proc_alive(pid, start, agent):
+    deadline = time.time() + timeout
+    while left and time.time() < deadline:
+        time.sleep(STOP_POLL_SEC)
+        left = [s for s in left if _alive(s)]
+    return left
+
+
+def stop_many(sessions: list[dict], term_timeout: float = 10.0) -> None:
+    """まとめて SIGTERM → (timeout) → 残りに SIGKILL。終了を待つ時間は全体で 1 回分で済む。
+    結果を各 s に書き込む。"""
+    # 同時に終わらせると 1 つずつより遅くなりうるので、数に応じて少し長く待つ
+    left = _signal_and_wait(sessions, signal.SIGTERM, term_timeout + 0.5 * max(0, len(sessions) - 1))
+    for s in left:
+        s["killed"] = True
+    _signal_and_wait(left, signal.SIGKILL, 5)
+    for s in sessions:
+        _record_stop(s)
+
+
+def stop_one(s: dict, term_timeout: float = 10.0) -> None:
+    stop_many([s], term_timeout)
+
+
+def _record_stop(s: dict) -> None:
+    """止まったこと、会話の記録が resume できる形で残っていることを確かめて s に書き込む。"""
+    agent = s.get("agent") or "claude"
+    if _alive(s):
         s["stopped"] = False
         s["error"] = "process did not exit"
         return
@@ -815,7 +844,9 @@ def cleanup_zellij(stopped: list[dict], closable: dict[str, set[int]] | None = N
         if not others:
             # 全部記録できたセッション: 丸ごと消す(標準の resurrect に --continue のまま拾われないように)
             zj("kill-session", zname, check=False)
-            time.sleep(0.5)
+            deadline = time.time() + 1.0
+            while time.time() < deadline and zj_sessions().get(zname) == "active":
+                time.sleep(0.05)
             zj("delete-session", "--force", zname, check=False)
             msgs.append(f"zellij session '{zname}' removed")
             continue
@@ -823,16 +854,18 @@ def cleanup_zellij(stopped: list[dict], closable: dict[str, set[int]] | None = N
         for p in panes:
             by_tab.setdefault(p["tab_id"], set()).add(p["id"])
         closed_tabs = 0
+        calls: list[tuple[tuple[str, ...], str | None]] = []
         for tab_id, ids in by_tab.items():
             mine = ids & ours
             if not mine:
                 continue
             if mine == ids:
-                zj("action", "close-tab", "-t", str(tab_id), session=zname, check=False)
+                calls.append((("action", "close-tab", "-t", str(tab_id)), zname))
                 closed_tabs += 1
             else:
                 for pid_ in mine:
-                    zj("action", "close-pane", "-p", str(pid_), session=zname, check=False)
+                    calls.append((("action", "close-pane", "-p", str(pid_)), zname))
+        zj_many(calls)
         closed = len(ours & {p["id"] for p in panes})
         msgs.append(f"zellij session '{zname}': closed {closed} pane(s) ({closed_tabs} tab(s)), "
                     f"{len(others)} other pane(s) left")
@@ -867,7 +900,7 @@ def cmd_save(a) -> int:
                 return 2
             print(f"waiting for {len(busy)} busy session(s)... "
                   f"({', '.join(s.get('name') or s['session_id'][:8] for s in busy)})", flush=True)
-            time.sleep(3)
+            time.sleep(1)
 
     # 2. 止める直前に読み直して記録(/clear による sessionId 変更を拾う)
     fresh = {s["pid"]: s for s in discover()}
@@ -879,14 +912,14 @@ def cmd_save(a) -> int:
     snap_path = SNAP_DIR / f"{ts}.json"
     screens = SNAP_DIR / f"{ts}.screens"
     screens.mkdir(exist_ok=True)
-    for s in sessions:
-        z = s.get("zellij")
-        if z:
-            out = zj("action", "dump-screen", "-p", str(z["pane_id"]), session=z["session"], check=False)
-            if out.strip():
-                f = screens / f"{s['session_id']}.txt"
-                f.write_text(out)
-                s["screen_file"] = str(f)
+    in_zellij = [s for s in sessions if s.get("zellij")]
+    dumps = zj_many([(("action", "dump-screen", "-p", str(s["zellij"]["pane_id"])), s["zellij"]["session"])
+                     for s in in_zellij])
+    for s, out in zip(in_zellij, dumps):
+        if out.strip():
+            f = screens / f"{s['session_id']}.txt"
+            f.write_text(out)
+            s["screen_file"] = str(f)
     # claude のいない(シェルの)タブも記録する。閉じるのは claude を止めたあと
     znames = {(s.get("zellij") or {}).get("session") for s in sessions} - {None}
     if a.zellij_session:
@@ -909,8 +942,8 @@ def cmd_save(a) -> int:
 
     # 3. 止めて確かめる(自分自身は最後に別プロセスで)
     others = [s for s in sessions if s["pid"] != self_pid]
+    stop_many(others)
     for s in others:
-        stop_one(s)
         mark = "ok" if s["stopped"] else f"FAILED: {s['error']}"
         print(f"  stop {s.get('name') or s['session_id'][:8]:<22} {mark}", flush=True)
     write_snapshot(snap_path, snap)
@@ -954,7 +987,7 @@ def detach_and_stop_self(snap_path: Path, self_s: dict) -> None:
         os.dup2(devnull, fd)
     log = open(STATE_DIR / "self-stop.log", "a")
     try:
-        time.sleep(1.5)
+        time.sleep(0.5)
         stop_one(self_s)
         snap = json.loads(snap_path.read_text())
         for i, s in enumerate(snap["sessions"]):
@@ -1413,14 +1446,16 @@ def group_of(s: dict, snap_sessions: list[dict]) -> str:
     return default_group()
 
 
-def restore_title(s: dict) -> tuple[str, bool]:
+def restore_title(s: dict, auto: set[str] | None = None) -> tuple[str, bool]:
     """復元するタブの題名と、それが自分で付けたものかどうか。
     自分で付けた題名 > 会話の題名 > セッション名。"""
     agent = s.get("agent") or "claude"
     z = s.get("zellij") or {}
     g = parse_tab(z.get("tab_name"))[0]
     t = tab_title(z.get("tab_name"))
-    if g and t and t not in load_auto_names() and t not in ("claude", "agy") and t != os.path.basename(s["cwd"].rstrip("/")):
+    if auto is None:
+        auto = load_auto_names()
+    if g and t and t not in auto and t not in ("claude", "agy") and t != os.path.basename(s["cwd"].rstrip("/")):
         return t, True
     return (conversation_title(s["session_id"], agent) or clean_title(strip_mark(z.get("title")))
             or s.get("name") or s["session_id"][:8]), False
@@ -1517,7 +1552,7 @@ def wait_for_resumed(targets: list[dict], where: dict[str, str], timeout: float)
             if all(pane_state(where[s["session_id"]], s["session_id"])[0] in ("trust", "exited")
                    for s in waiting):
                 break
-        time.sleep(1)
+        time.sleep(0.2)
     return seen
 
 
@@ -1569,10 +1604,11 @@ def cmd_restore(a) -> int:
 
     # claude とシェルのタブを、保存したときの並び順(セッション、タブの位置)で 1 つずつタブにする
     items: list[dict] = []
+    auto = load_auto_names() if targets else set()
     for s in targets:
         s["kind"] = "claude"
         s["restore_group"] = group_of(s, snap["sessions"])
-        title, custom = restore_title(s)
+        title, custom = restore_title(s, auto)
         title = title if custom else truncate(title, pane_width())
         s["restore_title"] = title
         s["restore_custom"] = custom
@@ -2319,13 +2355,14 @@ def cmd_adopt(a) -> int:
                 print("応答中のまま時間切れです(--force で待たずに止めます)")
                 return 2
             print(f"応答が終わるのを待っています... ({len(busy)} 件)", flush=True)
-            time.sleep(3)
+            time.sleep(1)
 
     fresh = {s["pid"]: s for s in discover()}
     chosen = [fresh.get(s["pid"], s) for s in chosen]
     for s in chosen:
         s["group"] = group
-        stop_one(s)
+    stop_many(chosen)
+    for s in chosen:
         mark = "ok" if s["stopped"] else f"FAILED: {s['error']}"
         print(f"  stop {s['session_id'][:8]}  {mark}", flush=True)
     ok = [s for s in chosen if s["stopped"]]
