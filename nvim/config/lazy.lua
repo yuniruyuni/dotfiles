@@ -270,6 +270,9 @@ require("lazy").setup({
     },
     { "neovim/nvim-lspconfig" }, -- server definitions; enabled in config/lsp.lua
 
+    -- --------------------------------------------------------------- notes
+    require("config.obsidian"), -- the Obsidian vault
+
     -- ---------------------------------------------------------------- misc
     {
       -- switches back to the ASCII input method when leaving insert mode.
